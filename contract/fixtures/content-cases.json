@@ -1,5 +1,5 @@
 {
-  "about": "How an SDK reads PopupContent that is incomplete or wrong. Each case builds its input from `content` when that key is present (any JSON value, even null); otherwise from `base`, with the top-level keys in `set` replaced and the keys in `remove` deleted. `expect: null` means the SDK skips the pop-up. Otherwise the parsed content, written back as JSON with colours as upper-case #RRGGBB or #RRGGBBAA, must match `expect`: objects match on the keys listed, arrays match in length and element by element, and a null value means the key is absent or null.",
+  "about": "How an SDK reads PopupContent that is incomplete or wrong. Every SDK runs these cases. Popup 2.0 media/web extensions (video, overlay, contentLevel, …) live in content-cases-popup2-media.json until Flutter serializes them too. Each case builds its input from `content` when that key is present (any JSON value, even null); otherwise from `base`, with the top-level keys in `set` replaced and the keys in `remove` deleted. `expect: null` means the SDK skips the pop-up. Otherwise the parsed content, written back as JSON with colours as upper-case #RRGGBB or #RRGGBBAA, must match `expect`: objects match on the keys listed, arrays match in length and element by element, and a null value means the key is absent or null.",
   "base": {
     "version": 1,
     "layout": "modal",
