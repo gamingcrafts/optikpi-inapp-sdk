@@ -65,7 +65,9 @@ Future<List<String>> _pumpPopup(
 }
 
 void main() {
-  testWidgets('bundled modal.json keeps card-band media (legacy stacked placement)', (tester) async {
+  testWidgets('bundled modal.json keeps card-band media (legacy stacked placement)', (
+    tester,
+  ) async {
     final json = readFixture('layouts/modal.json') as Map<String, dynamic>;
     final content = PopupContent.tryParse(json)!;
     expect(content.usesLegacyStackedPopup(), isTrue);
@@ -606,53 +608,52 @@ void main() {
     expect(receivedPoster, isNull);
   });
 
-  testWidgets(
-    'video without posterUrl shows fallback image while loading and on error',
-    (tester) async {
-      final cache = _fakeCache({'https://cdn.example/fallback.png': _samplePngBytes});
-      await cache.load('https://cdn.example/fallback.png');
-      final controller = _FakeVideoPlayerController();
-      VoidCallback? reportError;
-      String? receivedPoster;
+  testWidgets('video without posterUrl shows fallback image while loading and on error', (
+    tester,
+  ) async {
+    final cache = _fakeCache({'https://cdn.example/fallback.png': _samplePngBytes});
+    await cache.load('https://cdn.example/fallback.png');
+    final controller = _FakeVideoPlayerController();
+    VoidCallback? reportError;
+    String? receivedPoster;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: PopupMediaView(
-            video: const PopupVideo(url: 'https://cdn.example/clip.mp4'),
-            image: const PopupImage(url: 'https://cdn.example/fallback.png'),
-            images: cache,
-            placeholder: Colors.white,
-            videoBuilder: (context, video, {posterUrl, required onError}) {
-              reportError = onError;
-              receivedPoster = posterUrl;
-              return PopupVideoPlayer(
-                video: video,
-                posterUrl: posterUrl,
-                fallbackImage: const PopupImage(url: 'https://cdn.example/fallback.png'),
-                images: cache,
-                placeholder: Colors.white,
-                startupTimeout: const Duration(seconds: 5),
-                controllerFactory: (_) => controller,
-                onError: onError,
-              );
-            },
-          ),
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PopupMediaView(
+          video: const PopupVideo(url: 'https://cdn.example/clip.mp4'),
+          image: const PopupImage(url: 'https://cdn.example/fallback.png'),
+          images: cache,
+          placeholder: Colors.white,
+          videoBuilder: (context, video, {posterUrl, required onError}) {
+            reportError = onError;
+            receivedPoster = posterUrl;
+            return PopupVideoPlayer(
+              video: video,
+              posterUrl: posterUrl,
+              fallbackImage: const PopupImage(url: 'https://cdn.example/fallback.png'),
+              images: cache,
+              placeholder: Colors.white,
+              startupTimeout: const Duration(seconds: 5),
+              controllerFactory: (_) => controller,
+              onError: onError,
+            );
+          },
         ),
-      );
-      await tester.pump();
+      ),
+    );
+    await tester.pump();
 
-      // While video is loading without an explicit posterUrl, fallback image is shown as poster.
-      expect(receivedPoster, 'https://cdn.example/fallback.png');
-      expect(find.byType(PopupImageView), findsOneWidget);
-      expect(find.byType(Image), findsOneWidget);
+    // While video is loading without an explicit posterUrl, fallback image is shown as poster.
+    expect(receivedPoster, 'https://cdn.example/fallback.png');
+    expect(find.byType(PopupImageView), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
 
-      // Once video reports an error, PopupMediaView keeps showing the fallback still image.
-      reportError!();
-      await tester.pump();
-      expect(find.byType(PopupImageView), findsOneWidget);
-      expect(find.byType(Image), findsOneWidget);
-    },
-  );
+    // Once video reports an error, PopupMediaView keeps showing the fallback still image.
+    reportError!();
+    await tester.pump();
+    expect(find.byType(PopupImageView), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
+  });
 
   testWidgets('PopupVideoPlayer retains fallback image while a separate poster loads or fails', (
     tester,
