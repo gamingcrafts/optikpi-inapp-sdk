@@ -95,7 +95,11 @@
     },
     "mediaPlacement": {
       "enum": ["background", "modal"],
-      "description": "Whether attached image/video fills the popup (`background`) or stays in the card band above copy (`modal`). When omitted on modal/fullscreen, rows with no `fullscreenBackground` or `overlay` keep the original card placement; newer full-bleed creatives set `background` or persist overlay/background fields."
+      "description": "Android/iOS: whether attached image/video fills the popup (`background`) or stays in the card band above copy (`modal`). When omitted on modal/fullscreen, rows with no `fullscreenBackground` or `overlay` keep the original card placement; newer full-bleed creatives set `background` or persist overlay/background fields."
+    },
+    "webMediaPlacement": {
+      "enum": ["background", "modal"],
+      "description": "Web SDK only: same semantics as `mediaPlacement`, configured independently on the Web tab in the content builder. When omitted, Web resolution falls back to `mediaPlacement`, then legacy overlay inference."
     },
     "overlay": { "$ref": "#/$defs/overlay" },
     "contentLevel": {
@@ -111,8 +115,8 @@
       "description": "Web SDK only: modal size configured separately from native mobile SDKs. Mobile SDKs parse and ignore for rendering."
     },
     "webContentLevel": {
-      "enum": [1, 2],
-      "description": "Web SDK only: modal content placement (1 = top, 2 = bottom). Mobile SDKs parse and ignore for rendering."
+      "enum": [1, 2, 3],
+      "description": "Web SDK only: modal content placement (1 = top, 2 = center, 3 = bottom). Mobile SDKs parse and ignore for rendering."
     },
     "webImage": {
       "type": "object",
@@ -169,9 +173,30 @@
     {
       "if": { "properties": { "layout": { "const": "imageOnly" } } },
       "then": {
-        "description": "The builder can leave a title and body on content switched to imageOnly. SDKs don't draw them.",
-        "properties": { "size": { "enum": ["md", "lg", "iab_300x250"] }, "buttons": { "maxItems": 0 } },
-        "not": { "anyOf": [{ "required": ["position"] }, { "required": ["autoDismissSec"] }] }
+        "description": "Native mobile SDKs draw imageOnly without text or CTAs. The Web SDK may render a modal when webLayout is modal or Web-only fields are set; title, body, and up to two buttons are allowed for that path.",
+        "properties": { "size": { "enum": ["md", "lg", "iab_300x250"] } },
+        "not": { "anyOf": [{ "required": ["position"] }, { "required": ["autoDismissSec"] }] },
+        "allOf": [
+          {
+            "if": {
+              "anyOf": [
+                {
+                  "properties": { "webLayout": { "const": "modal" } },
+                  "required": ["webLayout"]
+                },
+                { "required": ["webImage"] },
+                { "required": ["webVideo"] },
+                { "required": ["webSize"] },
+                {
+                  "properties": { "webContentLevel": { "enum": [1, 2, 3] } },
+                  "required": ["webContentLevel"]
+                }
+              ]
+            },
+            "then": { "properties": { "buttons": { "maxItems": 2 } } },
+            "else": { "properties": { "buttons": { "maxItems": 0 } } }
+          }
+        ]
       }
     }
   ],
