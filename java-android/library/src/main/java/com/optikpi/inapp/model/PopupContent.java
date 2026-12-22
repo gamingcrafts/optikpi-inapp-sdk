@@ -295,7 +295,7 @@ public final class PopupContent {
     Object webContentLevelRaw = map.opt("webContentLevel");
     if (webContentLevelRaw instanceof Number n && Double.isFinite(n.doubleValue())) {
       int level = n.intValue();
-      if (level >= 1 && level <= 3) {
+      if (n.doubleValue() == level && level >= 1 && level <= 3) {
         webContentLevel = level;
       }
     }

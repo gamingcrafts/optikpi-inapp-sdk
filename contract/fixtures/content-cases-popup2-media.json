@@ -156,6 +156,16 @@
       "name": "out of range webContentLevel is dropped",
       "set": { "webContentLevel": 4 },
       "expect": { "webContentLevel": null }
+    },
+    {
+      "name": "fractional webContentLevel is dropped, not truncated",
+      "set": { "webContentLevel": 2.5 },
+      "expect": { "webContentLevel": null }
+    },
+    {
+      "name": "fractional webContentLevel just under 4 is dropped, not truncated",
+      "set": { "webContentLevel": 3.9 },
+      "expect": { "webContentLevel": null }
     }
   ]
 }
