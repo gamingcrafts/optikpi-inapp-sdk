@@ -82,6 +82,11 @@ public final class OptikpiInAppController {
   private volatile boolean shownThisVisit;
   private boolean picking;
   private boolean pickAgain;
+  /** While true, picks must not publish; a forced fetch is updating the waiting list. */
+  private volatile boolean refreshInFlight;
+  /** Bumped on forced refresh so stale {@code publish} runnables on the main queue are dropped. */
+  private volatile int pickEpoch;
+  private volatile boolean pendingForceFetch;
 
   public interface CurrentListener {
     void onChanged(ActivePopup active);
@@ -157,18 +162,18 @@ public final class OptikpiInAppController {
     }
 
     /**
-     * Replaces the waiting list with a fresh fetch response, filtering out any pop-up already
-     * drawn in this session so an in-flight fetch cannot resurrect it, while atomic with {@link
-     * #consumeWaiting} so a concurrent draw cannot overwrite the new response with the old list.
+     * Replaces the waiting list with a fresh fetch response, filtering out ids already drawn this
+     * session and ids remembered on the device so a refetch cannot resurrect them, while atomic
+     * with {@link #consumeWaiting} so a concurrent draw cannot overwrite the new response.
      */
-    synchronized void setWaiting(List<InAppPopup> popups) {
-      if (drawnIds.isEmpty()) {
-        waiting = Collections.unmodifiableList(new ArrayList<>(popups));
-        return;
+    synchronized void setWaiting(List<InAppPopup> popups, Set<String> rememberedIds) {
+      Set<String> exclude = new HashSet<>(drawnIds);
+      if (rememberedIds != null) {
+        exclude.addAll(rememberedIds);
       }
       List<InAppPopup> filtered = new ArrayList<>(popups.size());
       for (InAppPopup p : popups) {
-        if (!drawnIds.contains(p.id)) {
+        if (!exclude.contains(p.id)) {
           filtered.add(p);
         }
       }
@@ -276,8 +281,9 @@ public final class OptikpiInAppController {
       Session s = session;
       if (s != null) {
         flush(s);
-        fetchMoment();
-        // A pop-up that arrived while the app was away was not shown: it is waiting for this.
+        // Bypass the fetch throttle so a send-test or campaign delivery made while the app was away
+        // is not stuck behind a stale waiting list.
+        fetchMoment(true);
         showMoment();
       }
     }
@@ -481,23 +487,66 @@ public final class OptikpiInAppController {
     }
   }
 
+  /** Pulls waiting pop-ups now, ignoring {@code nextCheckAfterSec}. */
+  public void refreshPopups() {
+    runOnMain(
+        () -> {
+          if (session == null || !inForeground) {
+            return;
+          }
+          ActivePopup active = current;
+          if (active != null && !active.isTest && !active.drawn) {
+            InAppLog.log("drop " + active.popup.id + ": refresh before first draw");
+            setCurrent(null);
+          }
+          pickEpoch++;
+          refreshInFlight = true;
+          pickAgain = true;
+          fetchMoment(true);
+        });
+  }
+
   private void fetchMoment() {
+    fetchMoment(false);
+  }
+
+  private void fetchMoment(boolean force) {
+    fetchMoment(force, force ? pickEpoch : -1);
+  }
+
+  private void fetchMoment(boolean force, int forcedRefreshEpoch) {
     Session s = session;
     if (s == null) {
       return;
     }
-    workers.execute(() -> maybeFetch(s));
+    final int refreshEpoch = forcedRefreshEpoch;
+    workers.execute(() -> maybeFetch(s, force, refreshEpoch));
   }
 
-  private void maybeFetch(Session s) {
-    if (session != s || s.fetching || !inForeground || !s.throttle.canFetch(SystemClock.elapsedRealtime())) {
+  private void maybeFetch(Session s, boolean force, int forcedRefreshEpoch) {
+    final int refreshEpochAtRequest = force ? forcedRefreshEpoch : -1;
+    if (session != s || !inForeground) {
+      completeForcedRefreshIfCurrent(refreshEpochAtRequest, false, false);
+      return;
+    }
+    if (s.fetching) {
+      if (force) {
+        pendingForceFetch = true;
+      }
+      return;
+    }
+    if (!force && !s.throttle.canFetch(SystemClock.elapsedRealtime())) {
       return;
     }
     PopupRequestContext context = s.activeContext();
     if (context == null) {
+      completeForcedRefreshIfCurrent(refreshEpochAtRequest, false, false);
       return;
     }
     s.fetching = true;
+    final int startedRefreshEpoch = refreshEpochAtRequest;
+    boolean fetchSucceeded = false;
+    boolean authFailure = false;
     boolean tokenChanged = false;
     try {
       PopupFetchResult result = s.source.fetch(context);
@@ -505,7 +554,7 @@ public final class OptikpiInAppController {
         return;
       }
       s.throttle.recordResponse(SystemClock.elapsedRealtime(), result.nextCheckAfterSec);
-      s.setWaiting(result.popups);
+      s.setWaiting(result.popups, shown.load());
       InAppLog.log(
           "fetched "
               + result.popups.size()
@@ -513,19 +562,67 @@ public final class OptikpiInAppController {
               + s.throttle.getInterval().getSeconds()
               + " s");
       flush(s);
-      main.post(this::showMoment);
+      fetchSucceeded = true;
+      if (!force) {
+        main.post(this::showMoment);
+      }
     } catch (PopupHttpException e) {
       InAppLog.log("fetch failed: " + e);
-      if (e.isAuthFailure()) {
+      authFailure = e.isAuthFailure();
+      if (authFailure) {
         tokenChanged = !pauseIfCurrent(s, context);
       }
     } catch (Exception e) {
       InAppLog.log("fetch failed: " + e);
     } finally {
       s.fetching = false;
+      if (force && startedRefreshEpoch >= 0) {
+        final boolean chain = pendingForceFetch && session == s && inForeground;
+        if (chain) {
+          pendingForceFetch = false;
+        }
+        final int epoch = startedRefreshEpoch;
+        final boolean succeeded = fetchSucceeded;
+        final boolean authFail = authFailure;
+        main.post(
+            () -> {
+              if (chain) {
+                refreshInFlight = true;
+                pickAgain = true;
+                fetchMoment(true);
+              } else {
+                completeForcedRefreshOnMain(epoch, succeeded, authFail);
+              }
+            });
+      }
     }
     if (tokenChanged && session == s) {
       fetchMoment();
+    }
+  }
+
+  /** Worker thread: finish a forced refresh on the main looper with {@link #refreshPopups()}. */
+  private void completeForcedRefreshIfCurrent(
+      int startedRefreshEpoch, boolean fetchSucceeded, boolean authFailure) {
+    main.post(
+        () -> completeForcedRefreshOnMain(startedRefreshEpoch, fetchSucceeded, authFailure));
+  }
+
+  /**
+   * Main thread. Ends a forced refresh started at {@code startedRefreshEpoch}. Only the latest
+   * refresh generation ({@link #pickEpoch}) may clear {@link #refreshInFlight}.
+   */
+  private void completeForcedRefreshOnMain(
+      int startedRefreshEpoch, boolean fetchSucceeded, boolean authFailure) {
+    if (startedRefreshEpoch < 0 || startedRefreshEpoch != pickEpoch) {
+      return;
+    }
+    if (pendingForceFetch) {
+      return;
+    }
+    refreshInFlight = false;
+    if (!authFailure) {
+      showMoment();
     }
   }
 
@@ -574,6 +671,10 @@ public final class OptikpiInAppController {
   }
 
   private void maybeShow(Session s) {
+    if (refreshInFlight) {
+      pickAgain = true;
+      return;
+    }
     if (picking) {
       pickAgain = true;
       return;
@@ -586,18 +687,32 @@ public final class OptikpiInAppController {
     picking = true;
     pickAgain = false;
     int visitSnapshot = visit;
+    int pickEpochSnapshot = pickEpoch;
     InAppPopup next = null;
     try {
-      var shownIds = shown.load();
-      next =
-          ShowRules.pickPopupToShow(
-              s.getWaiting(), shownIds, route, s.blockedRoutes, Instant.now());
-      // Only an image the selected layout and size will draw is worth waiting for.
-      if (next != null
-          && inForeground
-          && next.content.drawsImage()
-          && !next.content.image.isGradient()) {
-        images.awaitLoad(next.content.image.url, IMAGE_WAIT_MS);
+      for (int prefetchPass = 0; prefetchPass < 4 && inForeground; prefetchPass++) {
+        Set<String> shownIds = shown.load();
+        next =
+            ShowRules.pickPopupToShow(
+                s.getWaiting(), shownIds, route, s.blockedRoutes, Instant.now());
+        if (next == null) {
+          break;
+        }
+        prefetchPopupImages(next);
+        if (visitSnapshot != visit || pickAgain) {
+          break;
+        }
+        InAppPopup repick =
+            ShowRules.pickPopupToShow(
+                s.getWaiting(), shown.load(), route, s.blockedRoutes, Instant.now());
+        if (repick == null) {
+          next = null;
+          break;
+        }
+        if (repick.id.equals(next.id)) {
+          break;
+        }
+        next = repick;
       }
     } catch (Exception e) {
       InAppLog.log("pick failed: " + e);
@@ -612,7 +727,9 @@ public final class OptikpiInAppController {
       return;
     }
     if (visitSnapshot != visit || pickAgain) {
-      maybeShow(s);
+      if (!refreshInFlight) {
+        maybeShow(s);
+      }
       return;
     }
     if (next == null || shownThisVisit || current != null || !inForeground) {
@@ -622,11 +739,16 @@ public final class OptikpiInAppController {
     int pickedVisit = visitSnapshot;
     // The pick ran on the worker thread. A logout or a screen change can land on the main thread
     // between that check and this post, so decide again where the state changes, in one go.
-    main.post(() -> publish(s, picked, pickedVisit));
+    main.post(() -> publish(s, picked, pickedVisit, pickEpochSnapshot));
   }
 
   /** Main thread. Shows [picked] only if the world is still the one it was picked for. */
-  private void publish(Session s, InAppPopup picked, int pickedVisit) {
+  private void publish(Session s, InAppPopup picked, int pickedVisit, int publishEpoch) {
+    if (refreshInFlight || publishEpoch != pickEpoch) {
+      InAppLog.log("drop " + picked.id + ": a forced refresh superseded this pick");
+      showMoment();
+      return;
+    }
     if (session != s
         || visit != pickedVisit
         || shownThisVisit
@@ -642,6 +764,14 @@ public final class OptikpiInAppController {
       showMoment(); // an older waiting pop-up may still have this visit
       return;
     }
+    InAppPopup bestNow =
+        ShowRules.pickPopupToShow(
+            s.getWaiting(), shown.load(), route, s.blockedRoutes, Instant.now());
+    if (bestNow == null || !bestNow.id.equals(picked.id)) {
+      InAppLog.log("drop " + picked.id + ": a newer delivery superseded it before publish");
+      showMoment();
+      return;
+    }
     // Not consumed yet: the pop-up stays waiting, and the visit unspent, until it is really drawn
     // (see didDraw). One that is dropped before that, expired during the image wait or hidden by
     // a screen change, can then be tried again instead of being lost.
@@ -653,7 +783,40 @@ public final class OptikpiInAppController {
     runOnMain(() -> showTestOnMain(content));
   }
 
+  private static String imagePrefetchUrl(PopupContent content) {
+    String waitUrl = null;
+    if (content.rendersVideoMedia()) {
+      waitUrl = content.getEffectiveVideoPosterUrl();
+      if (waitUrl != null && waitUrl.startsWith("gradient:")) {
+        waitUrl = null;
+      }
+    } else if (content.drawsImage() && content.image != null && !content.image.isGradient()) {
+      waitUrl = content.image.url;
+    }
+    return waitUrl;
+  }
+
+  private void prefetchPopupImages(InAppPopup popup) {
+    PopupContent content = popup.content;
+    String waitUrl = imagePrefetchUrl(content);
+    if (content.rendersVideoMedia()) {
+      String poster = content.getEffectiveVideoPosterUrl();
+      if (content.image != null
+          && !content.image.isGradient()
+          && poster != null
+          && !poster.startsWith("gradient:")
+          && !poster.equals(content.image.url)) {
+        images.load(content.image.url);
+      }
+    }
+    if (waitUrl != null) {
+      images.awaitLoad(waitUrl, IMAGE_WAIT_MS);
+    }
+  }
+
   private void showTestOnMain(PopupContent content) {
+    // A preview must not lose to a pick that was still prefetching on the worker thread.
+    pickAgain = false;
     testCount++;
     InAppPopup popup =
         new InAppPopup(
