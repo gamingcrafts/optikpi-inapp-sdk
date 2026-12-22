@@ -38,7 +38,7 @@ dependencies:
     git:
       url: https://github.com/gamingcrafts/optikpi-inapp-sdk.git
       path: flutter
-      ref: flutter-v0.3.1
+      ref: flutter-v0.4.0
 ```
 
 Then add the builder and route observer, and call `init` at login:

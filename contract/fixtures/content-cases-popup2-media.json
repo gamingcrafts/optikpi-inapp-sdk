@@ -146,6 +146,16 @@
           }
         ]
       }
+    },
+    {
+      "name": "webContentLevel 3 (bottom) is kept",
+      "set": { "webContentLevel": 3 },
+      "expect": { "webContentLevel": 3 }
+    },
+    {
+      "name": "out of range webContentLevel is dropped",
+      "set": { "webContentLevel": 4 },
+      "expect": { "webContentLevel": null }
     }
   ]
 }

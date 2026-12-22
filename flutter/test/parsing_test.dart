@@ -86,6 +86,18 @@ void main() {
       expect(content.webContentLevel, 2);
     });
 
+    test('webContentLevel keeps 1..3 (3 = bottom on Web) and drops anything else', () {
+      final json = readFixture('layouts/modal-video.json') as Map<String, dynamic>;
+      for (final level in [1, 2, 3]) {
+        final content = PopupContent.tryParse({...json, 'webContentLevel': level})!;
+        expect(content.webContentLevel, level);
+        expect(content.toJson()['webContentLevel'], level);
+      }
+      for (final level in [0, 4, '3', 2.5]) {
+        expect(PopupContent.tryParse({...json, 'webContentLevel': level})!.webContentLevel, isNull);
+      }
+    });
+
     test('fullscreen-gif.json parses animated GIF, overlay and web fields losslessly', () {
       final json = readFixture('layouts/fullscreen-gif.json') as Map<String, dynamic>;
       final content = PopupContent.tryParse(json)!;

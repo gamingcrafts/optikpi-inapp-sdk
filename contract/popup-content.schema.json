@@ -118,6 +118,10 @@
       "enum": [1, 2, 3],
       "description": "Web SDK only: modal content placement (1 = top, 2 = center, 3 = bottom). Mobile SDKs parse and ignore for rendering."
     },
+    "webVideo": {
+      "$ref": "#/$defs/video",
+      "description": "Web SDK only: video configured separately from native mobile SDKs (same shape as `video`). Mobile SDKs ignore it."
+    },
     "webImage": {
       "type": "object",
       "required": ["url"],

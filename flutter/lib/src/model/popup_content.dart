@@ -735,7 +735,7 @@ class PopupContent {
     final explicitPlacement = _enumByName(PopupMediaPlacement.values, map['mediaPlacement']);
     final webContentLevelRaw = map['webContentLevel'];
     final webContentLevel =
-        webContentLevelRaw is int && (webContentLevelRaw == 1 || webContentLevelRaw == 2)
+        webContentLevelRaw is int && webContentLevelRaw >= 1 && webContentLevelRaw <= 3
             ? webContentLevelRaw
             : null;
 
