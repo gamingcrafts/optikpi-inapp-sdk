@@ -78,7 +78,7 @@ describe('Modal renderer (Shadow DOM)', () => {
       onImageTap: vi.fn(),
       onDismiss: vi.fn()
     });
-    const modal = handle.shadowRoot.querySelector('[data-testid="optikpi-legacy-modal"]');
+    const modal = handle.shadowRoot.querySelector<HTMLElement>('[data-testid="optikpi-legacy-modal"]');
     expect(modal?.classList.contains('optikpi-modal--legacy-stacked-band')).toBe(false);
     expect(modal?.style.getPropertyValue('--optikpi-modal-target-min')).toBe('390px');
     handle.destroy();
