@@ -79,12 +79,16 @@ OptikpiInApp.init(
 OptikpiInApp.logout(this);
 ```
 
-Vendor the repo at ref `java-android-v0.1.0` (same idea as `flutter-v…` above). The five integration
+Vendor the repo at ref `java-android-v0.2.0` (same idea as `flutter-v…` above). The five integration
 steps, all options and the behaviour are in [`java-android/README.md`](java-android/README.md).
 
-### React Native, Web JS
+### Web JS
 
-Planned. They will follow `API.md` and run `contract/fixtures` in their tests.
+See [`js/README.md`](js/README.md).
+
+### React Native
+
+Planned. It will follow `API.md` and run `contract/fixtures` in its tests.
 
 ## Releases
 
