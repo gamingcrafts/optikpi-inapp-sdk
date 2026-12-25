@@ -13,13 +13,16 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import android.view.ViewGroup;
 import com.optikpi.inapp.model.PopupContent;
+import com.optikpi.inapp.render.PopupOverlayLayerView;
 import com.optikpi.inapp.render.PopupOverlayView;
+import com.optikpi.inapp.render.PopupMediaView;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
+import com.optikpi.inapp.model.PopupEnums.PopupContentLevel;
 
 @RunWith(RobolectricTestRunner.class)
 public class PopupOverlayViewTest {
@@ -344,6 +347,172 @@ public class PopupOverlayViewTest {
         "there is more content than fits, so the action is reached by scrolling",
         scroll.getChildAt(0).getHeight() > scroll.getHeight());
     assertNotNull("the action is in the scrolling content", findText(scroll, "Claim"));
+  }
+
+  @Test
+  public void legacyModalWithImageUsesStackedBandAndThemeTextColor() throws Exception {
+    JSONObject json =
+        new JSONObject()
+            .put("version", 1)
+            .put("layout", "modal")
+            .put("size", "lg")
+            .put("title", "FELIZ CUMPLEAÑOS Carlos")
+            .put("body", "Hoy en tu dia te regalamos un bono para que apuestes en deportes")
+            .put(
+                "image",
+                new JSONObject()
+                    .put(
+                        "url",
+                        "https://cdn.example/bono.png")
+                    .put("alt", "Bono"))
+            .put(
+                "buttons",
+                new JSONArray()
+                    .put(
+                        new JSONObject()
+                            .put("label", "CANJEA")
+                            .put("style", "primary")
+                            .put("action", new JSONObject().put("type", "dismiss"))))
+            .put(
+                "theme",
+                new JSONObject()
+                    .put("background", "#FFFFFF")
+                    .put("text", "#101828")
+                    .put("primary", "#009E40")
+                    .put("overlayOpacity", 0.5)
+                    .put("radius", 8));
+    PopupContent content = PopupContent.tryParse(json);
+    assertNotNull(content);
+    assertTrue(content.usesLegacyStackedPopup());
+    assertFalse(content.usesDisplayedFullBleedBackgroundMedia());
+
+    PopupOverlayView overlay =
+        new PopupOverlayView(context, content, null, NO_OP);
+    overlay.measure(
+        View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY));
+    overlay.layout(0, 0, 1080, 2400);
+
+    assertEquals(0, countViews(overlay, PopupOverlayLayerView.class));
+    TextView title = findText(overlay, "FELIZ CUMPLEAÑOS Carlos");
+    assertNotNull(title);
+    assertEquals(content.theme.text, title.getCurrentTextColor());
+    assertEquals(1, countViews(overlay, PopupMediaView.class));
+  }
+
+  @Test
+  public void iabModalWithBackgroundPlacementIsTextOnly() throws Exception {
+    JSONObject json =
+        new JSONObject()
+            .put("version", 1)
+            .put("layout", "modal")
+            .put("size", "iab_300x250")
+            .put("title", "Jackpot")
+            .put("body", "Win today")
+            .put("mediaPlacement", "background")
+            .put("fullscreenBackground", "image")
+            .put(
+                "image",
+                new JSONObject().put("url", "https://cdn.example/hero.png").put("alt", "Hero"))
+            .put(
+                "buttons",
+                new JSONArray()
+                    .put(
+                        new JSONObject()
+                            .put("label", "Play")
+                            .put("style", "primary")
+                            .put("action", new JSONObject().put("type", "dismiss"))))
+            .put(
+                "theme",
+                new JSONObject()
+                    .put("background", "#FFFFFF")
+                    .put("text", "#101828")
+                    .put("primary", "#009E40")
+                    .put("overlayOpacity", 0.5)
+                    .put("radius", 8));
+    PopupContent content = PopupContent.tryParse(json);
+    assertNotNull(content);
+    assertFalse(content.usesDisplayedFullBleedBackgroundMedia());
+
+    PopupOverlayView overlay =
+        new PopupOverlayView(context, content, null, NO_OP);
+    overlay.measure(
+        View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY));
+    overlay.layout(0, 0, 1080, 2400);
+
+    assertEquals(0, countViews(overlay, PopupMediaView.class));
+    TextView title = findText(overlay, "Jackpot");
+    assertNotNull(title);
+    assertEquals(content.theme.text, title.getCurrentTextColor());
+  }
+
+  @Test
+  public void fullscreenFullBleedUsesOverlayAndCentersContentLevel2() throws Exception {
+    JSONObject json =
+        new JSONObject()
+            .put("version", 1)
+            .put("layout", "fullscreen")
+            .put("size", "lg")
+            .put("title", "Headline")
+            .put("body", "Body copy")
+            .put(
+                "image",
+                new JSONObject().put("url", "https://cdn.example/hero.png").put("alt", "Hero"))
+            .put("mediaPlacement", "background")
+            .put("fullscreenBackground", "image")
+            .put("contentLevel", 2)
+            .put(
+                "overlay",
+                new JSONObject()
+                    .put("mode", "gradient")
+                    .put("color", "rgba(0,0,0,0)")
+                    .put("endColor", "rgba(0,0,0,0.8)")
+                    .put("angle", 180))
+            .put(
+                "buttons",
+                new JSONArray()
+                    .put(
+                        new JSONObject()
+                            .put("label", "Go")
+                            .put("style", "primary")
+                            .put("action", new JSONObject().put("type", "dismiss"))))
+            .put(
+                "theme",
+                new JSONObject()
+                    .put("background", "#FFFFFF")
+                    .put("text", "#101828")
+                    .put("primary", "#009E40")
+                    .put("overlayOpacity", 0.5)
+                    .put("radius", 0));
+    PopupContent content = PopupContent.tryParse(json);
+    assertNotNull(content);
+    assertFalse(content.usesLegacyStackedPopup());
+    assertTrue(content.usesDisplayedFullBleedBackgroundMedia());
+
+    PopupOverlayView overlay =
+        new PopupOverlayView(context, content, null, NO_OP);
+    overlay.measure(
+        View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY));
+    overlay.layout(0, 0, 1080, 2400);
+
+    assertEquals(1, countViews(overlay, PopupOverlayLayerView.class));
+    TextView title = findText(overlay, "Headline");
+    assertNotNull(title);
+    assertEquals(0xFFFFFFFF, title.getCurrentTextColor());
+    assertEquals(PopupContentLevel.level2, content.contentLevel);
+  }
+
+  private static int countViews(View root, Class<? extends View> type) {
+    int count = type.isInstance(root) ? 1 : 0;
+    if (root instanceof ViewGroup) {
+      ViewGroup group = (ViewGroup) root;
+      for (int i = 0; i < group.getChildCount(); i++) {
+        count += countViews(group.getChildAt(i), type);
+      }
+    }
+    return count;
   }
 
   private static android.widget.ScrollView findScroll(View root) {

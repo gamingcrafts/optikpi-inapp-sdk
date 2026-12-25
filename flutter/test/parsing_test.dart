@@ -30,28 +30,223 @@ void main() {
     final files =
         Directory('${contractFixtures.path}/layouts').listSync().whereType<File>().toList()
           ..sort((a, b) => a.path.compareTo(b.path));
+    final canonicalNames = PopupLayout.values.map((l) => '${l.name}.json').toSet();
 
-    test('one file per layout', () {
-      expect(
-        files.map((f) => f.uri.pathSegments.last).toSet(),
-        PopupLayout.values.map((l) => '${l.name}.json').toSet(),
-      );
+    test('contains one canonical file per layout', () {
+      expect(files.map((f) => f.uri.pathSegments.last).toSet(), containsAll(canonicalNames));
     });
 
     for (final file in files) {
       final name = file.uri.pathSegments.last;
-      test('$name parses and matches the bundled template of its layout', () {
-        final json = readFixture('layouts/$name') as Map<String, dynamic>;
-        final content = PopupContent.tryParse(json);
-        expect(content, isNotNull);
-        expect(content!.layout.name, json['layout']);
-        // The mock source serves these, so a fixture edit must reach the templates too.
-        final template = mockPopupTemplates.firstWhere(
-          (t) => t.content['layout'] == json['layout'],
-        );
-        expect(template.content, json);
-      });
+      final isCanonical = canonicalNames.contains(name);
+      test(
+        '$name parses${isCanonical ? ' and matches the bundled template of its layout' : ''}',
+        () {
+          final json = readFixture('layouts/$name') as Map<String, dynamic>;
+          final content = PopupContent.tryParse(json);
+          expect(content, isNotNull);
+          expect(content!.layout.name, json['layout']);
+          // Round-trip through toJson() must be lossless.
+          expect(PopupContent.tryParse(content.toJson())!.toJson(), content.toJson());
+          if (isCanonical) {
+            // The mock source serves these, so a fixture edit must reach the templates too.
+            final template = mockPopupTemplates.firstWhere(
+              (t) => t.content['layout'] == json['layout'],
+            );
+            expect(template.content, json);
+          }
+        },
+      );
     }
+  });
+
+  group('media and web-field sample fixtures', () {
+    test('modal-video.json parses video, overlay, contentLevel and web fields', () {
+      final json = readFixture('layouts/modal-video.json') as Map<String, dynamic>;
+      final content = PopupContent.tryParse(json)!;
+      expect(content.layout, PopupLayout.modal);
+      expect(content.size, PopupSize.lg);
+      expect(content.hasMediaBackground, isTrue);
+      expect(content.fullscreenBackground, PopupFullscreenBackground.image);
+      expect(content.contentLevel, PopupContentLevel.level4);
+      expect(content.video, isNotNull);
+      expect(content.video!.url, contains('popup-fullscreen-sample.mp4'));
+      expect(content.video!.loop, isTrue);
+      expect(content.video!.muted, isTrue);
+      expect(content.effectiveVideoPosterUrl, content.image!.url);
+      expect(content.overlay, isNotNull);
+      expect(content.overlay!.mode, PopupOverlayMode.solid);
+      expect(content.overlay!.color, const Color(0x00000000));
+      expect(content.overlay!.endColor, const Color(0xCC000000));
+      expect(content.overlay!.angle, 180);
+      expect(content.overlay!.css, 'rgba(164, 114, 192, 0.84)');
+      expect(content.overlay!.opacity, 0.1);
+      expect(content.webLayout, PopupWebLayout.modal);
+      expect(content.webSize, PopupSize.md);
+      expect(content.webContentLevel, 2);
+    });
+
+    test('webContentLevel keeps 1..3 (3 = bottom on Web) and drops anything else', () {
+      final json = readFixture('layouts/modal-video.json') as Map<String, dynamic>;
+      for (final level in [1, 2, 3]) {
+        final content = PopupContent.tryParse({...json, 'webContentLevel': level})!;
+        expect(content.webContentLevel, level);
+        expect(content.toJson()['webContentLevel'], level);
+      }
+      for (final level in [0, 4, '3', 2.5]) {
+        expect(PopupContent.tryParse({...json, 'webContentLevel': level})!.webContentLevel, isNull);
+      }
+    });
+
+    test('fullscreen-gif.json parses animated GIF, overlay and web fields losslessly', () {
+      final json = readFixture('layouts/fullscreen-gif.json') as Map<String, dynamic>;
+      final content = PopupContent.tryParse(json)!;
+      expect(content.layout, PopupLayout.fullscreen);
+      expect(content.size, PopupSize.lg);
+      expect(content.hasMediaBackground, isTrue);
+      expect(content.video, isNull);
+      expect(content.image!.url, contains('popup-animated-sample.gif'));
+      expect(content.overlay!.mode, PopupOverlayMode.solid);
+      expect(content.overlay!.color, const Color(0xFF000000));
+      expect(content.overlay!.endColor, const Color(0x00000000));
+      expect(content.overlay!.css, 'rgb(193, 127, 230)');
+      expect(content.overlay!.opacity, 0.45);
+      expect(content.contentLevel, PopupContentLevel.level4);
+      expect(content.webLayout, PopupWebLayout.modal);
+      expect(content.webSize, PopupSize.md);
+      expect(content.webContentLevel, 2);
+      expect(content.webImage?.url, content.image!.url);
+      expect(content.buttons, hasLength(2));
+      expect(content.buttons[0].webAction?.type, PopupWebActionType.url);
+      expect(content.buttons[0].webAction?.openInNewTab, isTrue);
+      expect(content.buttons[1].webAction?.openInNewTab, isFalse);
+    });
+
+    test('effectiveVideoPosterUrl skips gradient images and prefers video.posterUrl', () {
+      final withPoster =
+          PopupContent.tryParse({
+            'layout': 'fullscreen',
+            'image': {'url': 'https://cdn.example/img.jpg'},
+            'video': {
+              'url': 'https://cdn.example/v.mp4',
+              'posterUrl': 'https://cdn.example/poster.jpg',
+              'muted': true,
+            },
+          })!;
+      expect(withPoster.effectiveVideoPosterUrl, 'https://cdn.example/poster.jpg');
+
+      final withGradient =
+          PopupContent.tryParse({
+            'layout': 'fullscreen',
+            'image': {'url': 'gradient:#000000,#FFFFFF'},
+            'video': {'url': 'https://cdn.example/v.mp4', 'muted': true},
+          })!;
+      expect(withGradient.effectiveVideoPosterUrl, isNull);
+    });
+
+    test('video defaults loop and muted to true and ignores blank url', () {
+      final parsed =
+          PopupContent.tryParse({
+            'layout': 'modal',
+            'video': {
+              'url': 'https://cdn.example/clip.mp4',
+              'posterUrl': 'https://cdn.example/poster.jpg',
+            },
+          })!;
+      expect(parsed.video?.url, 'https://cdn.example/clip.mp4');
+      expect(parsed.video?.posterUrl, 'https://cdn.example/poster.jpg');
+      expect(parsed.video?.loop, isTrue);
+      expect(parsed.video?.muted, isTrue);
+      expect(parsed.effectiveFullscreenBackground, PopupFullscreenBackground.image);
+
+      final blank =
+          PopupContent.tryParse({
+            'layout': 'modal',
+            'video': {'url': '  ', 'muted': true},
+          })!;
+      expect(blank.video, isNull);
+    });
+
+    test('overlay parses gradient, clamps opacity, and drops invalid mode', () {
+      final parsed =
+          PopupContent.tryParse({
+            'layout': 'modal',
+            'overlay': {
+              'mode': 'gradient',
+              'color': 'rgba(0,0,0,0)',
+              'endColor': 'rgba(0,0,0,0.8)',
+              'css': 'linear-gradient(180deg, rgba(0,0,0,0) 0%, rgba(0,0,0,0.8) 100%)',
+              'opacity': 1.5,
+            },
+          })!;
+      expect(parsed.overlay?.mode, PopupOverlayMode.gradient);
+      expect(parsed.overlay?.color, const Color(0x00000000));
+      expect(parsed.overlay?.endColor, const Color(0xCC000000));
+      expect(parsed.overlay?.angle, 180);
+      expect(parsed.overlay?.opacity, 1.0);
+
+      final invalid =
+          PopupContent.tryParse({
+            'layout': 'modal',
+            'overlay': {'mode': 'radial', 'color': '#000000'},
+          })!;
+      expect(invalid.overlay, isNull);
+    });
+
+    test('mediaPlacement defaults preserve legacy card-band creatives', () {
+      final legacyModal =
+          PopupContent.tryParse({
+            'layout': 'modal',
+            'image': {'url': 'https://cdn.example/a.png'},
+          })!;
+      expect(legacyModal.mediaPlacement, isNull);
+      expect(legacyModal.resolveMediaPlacement(), PopupMediaPlacement.modal);
+      expect(legacyModal.usesLegacyStackedPopup(), isTrue);
+      expect(legacyModal.usesDisplayedFullBleedBackgroundMedia(), isFalse);
+
+      final fullBleed =
+          PopupContent.tryParse({
+            'layout': 'modal',
+            'mediaPlacement': 'background',
+            'image': {'url': 'https://cdn.example/a.png'},
+            'overlay': {'mode': 'solid', 'color': '#000000'},
+          })!;
+      expect(fullBleed.usesDisplayedFullBleedBackgroundMedia(), isTrue);
+    });
+
+    test('contentLevel and fullscreenBackground defaults and fallbacks', () {
+      expect(
+        PopupContent.tryParse({'layout': 'fullscreen', 'contentLevel': 2})!.contentLevel,
+        PopupContentLevel.level2,
+      );
+      expect(
+        PopupContent.tryParse({'layout': 'fullscreen', 'contentLevel': 9})!.contentLevel,
+        PopupContentLevel.level4,
+      );
+      expect(
+        PopupContent.tryParse({'layout': 'fullscreen', 'contentLevel': 'top'})!.contentLevel,
+        PopupContentLevel.level4,
+      );
+      expect(
+        PopupContent.tryParse({
+          'layout': 'fullscreen',
+          'image': {'url': 'https://cdn.example/bg.png'},
+        })!.effectiveFullscreenBackground,
+        PopupFullscreenBackground.image,
+      );
+      expect(
+        PopupContent.tryParse({'layout': 'fullscreen'})!.effectiveFullscreenBackground,
+        PopupFullscreenBackground.color,
+      );
+      expect(
+        PopupContent.tryParse({
+          'layout': 'fullscreen',
+          'image': {'url': 'https://cdn.example/bg.png'},
+          'fullscreenBackground': 'color',
+        })!.effectiveFullscreenBackground,
+        PopupFullscreenBackground.color,
+      );
+    });
   });
 
   group('contract/fixtures/fetch-response-cases.json', () {

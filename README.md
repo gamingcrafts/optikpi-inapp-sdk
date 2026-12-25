@@ -14,7 +14,7 @@ same everywhere.
 | Flutter (Android, iOS and other Flutter targets) | [`flutter/`](flutter/) | Available | `optikpi_inapp` |
 | Java Android | [`java-android/`](java-android/) | Available | `optikpi_inapp` |
 | React Native | `react-native/` | Planned | |
-| Web JS | `js/` | Planned | |
+| Web JS | [`js/`](js/) | Available | `optikpi-inapp` |
 
 ## What's in the repo
 
@@ -22,7 +22,7 @@ same everywhere.
 |---|---|
 | [`API.md`](API.md) | The pull API contract: fetch `GET {baseUrl}/v1/inapp/popups`, events `POST {baseUrl}/ingest/popup`, Bearer auth. One copy for every SDK. |
 | [`contract/popup-content.schema.json`](contract/popup-content.schema.json) | JSON Schema of `PopupContent`, the content of one pop-up. |
-| [`contract/fixtures/`](contract/fixtures/) | Shared test data: one sample per layout (`layouts/`), and the malformed content and responses every SDK must read the same way (`content-cases.json`, `fetch-response-cases.json`). Each SDK's tests run them. |
+| [`contract/fixtures/`](contract/fixtures/) | Shared test data: one sample per layout (`layouts/`), content parsing cases every SDK runs (`content-cases.json`, `fetch-response-cases.json`), plus Java-only popup 2.0 media cases (`content-cases-popup2-media.json`) until Flutter serializes those fields. |
 | [`flutter/`](flutter/) | The Flutter package. |
 | [`java-android/`](java-android/) | The Java Android library (`com.optikpi.inapp`). |
 
@@ -38,7 +38,7 @@ dependencies:
     git:
       url: https://github.com/gamingcrafts/optikpi-inapp-sdk.git
       path: flutter
-      ref: flutter-v0.3.1
+      ref: flutter-v0.4.0
 ```
 
 Then add the builder and route observer, and call `init` at login:
@@ -79,12 +79,16 @@ OptikpiInApp.init(
 OptikpiInApp.logout(this);
 ```
 
-Vendor the repo at ref `java-android-v0.1.0` (same idea as `flutter-v…` above). The five integration
+Vendor the repo at ref `java-android-v0.2.0` (same idea as `flutter-v…` above). The five integration
 steps, all options and the behaviour are in [`java-android/README.md`](java-android/README.md).
 
-### React Native, Web JS
+### Web JS
 
-Planned. They will follow `API.md` and run `contract/fixtures` in their tests.
+See [`js/README.md`](js/README.md).
+
+### React Native
+
+Planned. It will follow `API.md` and run `contract/fixtures` in its tests.
 
 ## Releases
 
