@@ -100,6 +100,25 @@ function writeJsonArray(storage: StorageAdapter, key: string, items: unknown[]):
   }
 }
 
+function readJsonObject<T>(storage: StorageAdapter, key: string): T | null {
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonObject(storage: StorageAdapter, key: string, value: unknown): boolean {
+  try {
+    storage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const MUTATION_LOCK_KEY = 'optikpi_inapp.lock';
 const MUTATION_LOCK_TTL_MS = 2000;
 const MUTATION_LOCK_ATTEMPTS = 40;
@@ -123,15 +142,18 @@ function mutationLockIsExpired(value: string | null): boolean {
 
 /** Acquire only when the lock is missing/expired and still matches the observed snapshot (CAS). */
 function tryAcquireMutationLock(storage: StorageAdapter, token: string): boolean {
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (let attempt = 0; attempt < 16; attempt++) {
     const observed = storage.getItem(MUTATION_LOCK_KEY);
-    if (!mutationLockIsExpired(observed)) {
+    if (observed !== null && !mutationLockIsExpired(observed)) {
       return false;
     }
     if (storage.getItem(MUTATION_LOCK_KEY) !== observed) {
       continue;
     }
     storage.setItem(MUTATION_LOCK_KEY, token);
+    if (storage.getItem(MUTATION_LOCK_KEY) !== token) {
+      continue;
+    }
     if (storage.getItem(MUTATION_LOCK_KEY) !== token) {
       continue;
     }
@@ -319,6 +341,11 @@ export class ShownStore {
   static readonly STORAGE_KEY = 'optikpi_inapp.shown';
   /** Popup ids queued for removal when a synchronous release could not persist (e.g. mutex busy on unload). */
   static readonly RELEASE_INTENTS_KEY = 'optikpi_inapp.shown.release_intents';
+  /** Per-entry earned BFCache impression payloads (`<key>.<stageId>`). */
+  static readonly BFCACHE_EARNED_IMPRESSION_KEY = 'optikpi_inapp.bfcache_earned_impression';
+  /** Manifest of staged BFCache earned-impression stage ids. */
+  static readonly BFCACHE_EARNED_IMPRESSIONS_MANIFEST_KEY =
+    'optikpi_inapp.bfcache_earned_impressions';
   /** How long past popup expiry an id is kept (device clock may run ahead). */
   static readonly EXPIRY_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -328,6 +355,8 @@ export class ShownStore {
   /** Claims kept when localStorage cannot persist them. Valid for this tab only. */
   private readonly sessionClaims = new Set<string>();
   private readonly pendingReleaseIds = new Set<string>();
+  /** Release retries waiting on a durable intent that never persisted (e.g. quota). */
+  private readonly pendingReleaseIntentUnpublished = new Set<string>();
   private releaseRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly unsubscribeStorage: () => void;
 
@@ -394,9 +423,16 @@ export class ShownStore {
   private readPruneMaybePersist(): Map<string, number> {
     const entries = this.readEntries();
     const pruned = this.pruneEntries(entries);
-    const released = this.consumeReleaseIntents(entries, true);
+    const { changed: released, consumedIds } = this.applyReleaseIntents(entries);
     if (pruned || released) {
-      this.writeEntries(entries);
+      if (!this.writeEntries(entries)) {
+        const fresh = this.readEntries();
+        this.pruneEntries(fresh);
+        return fresh;
+      }
+      if (consumedIds.length > 0) {
+        this.clearConsumedReleaseIntents(consumedIds);
+      }
     }
     return entries;
   }
@@ -436,10 +472,23 @@ export class ShownStore {
     return [];
   }
 
+  private releaseIntentRecordIsPresent(id: string): boolean {
+    try {
+      return this.storage.getItem(this.releaseIntentRecordKey(id)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   private readReleaseIntentIds(): string[] {
-    const merged = new Set<string>(this.readReleaseIntentManifestIds());
+    const merged = new Set<string>();
     for (const id of this.listReleaseIntentRecordIds()) {
       merged.add(id);
+    }
+    for (const id of this.readReleaseIntentManifestIds()) {
+      if (this.releaseIntentRecordIsPresent(id)) {
+        merged.add(id);
+      }
     }
     return [...merged];
   }
@@ -456,16 +505,25 @@ export class ShownStore {
     writeJsonArray(this.storage, ShownStore.RELEASE_INTENTS_KEY, ids);
   }
 
+  /** Applies durable release intents in memory; returns ids removed from `entries`. */
+  private applyReleaseIntents(entries: Map<string, number>): {
+    changed: boolean;
+    consumedIds: string[];
+  } {
+    const intents = this.readReleaseIntentIds();
+    const consumedIds: string[] = [];
+    for (const id of intents) {
+      entries.delete(id);
+      consumedIds.push(id);
+    }
+    return { changed: consumedIds.length > 0, consumedIds };
+  }
+
   /** Applies durable release intents; optionally clears them from storage after consumption. */
   private consumeReleaseIntents(entries: Map<string, number>, persistIntentCleanup: boolean): boolean {
-    const intents = this.readReleaseIntentIds();
-    if (intents.length === 0) return false;
-    let changed = false;
-    for (const id of intents) {
-      if (entries.delete(id)) changed = true;
-    }
-    if (persistIntentCleanup) {
-      this.clearConsumedReleaseIntents(intents);
+    const { changed, consumedIds } = this.applyReleaseIntents(entries);
+    if (persistIntentCleanup && consumedIds.length > 0) {
+      this.clearConsumedReleaseIntents(consumedIds);
     }
     return changed;
   }
@@ -485,17 +543,35 @@ export class ShownStore {
   }
 
   /** Records a release intent without the storage mutex (survives tab teardown). */
-  private recordReleaseIntentBestEffort(id: string): void {
+  private recordReleaseIntentBestEffort(id: string): boolean {
     try {
       this.storage.setItem(this.releaseIntentRecordKey(id), '1');
       this.mergeReleaseIntentManifest(id);
+      this.pendingReleaseIntentUnpublished.delete(id);
+      return true;
     } catch {
       // Intent is advisory; in-memory retry remains as a fast path.
+      return false;
     }
   }
 
+  private queueDeferredRelease(id: string): void {
+    if (!this.recordReleaseIntentBestEffort(id)) {
+      this.pendingReleaseIntentUnpublished.add(id);
+    }
+    this.pendingReleaseIds.add(id);
+    this.scheduleReleaseRetry();
+    this.cache = null;
+  }
+
   private mergeReleaseIntentManifest(id: string): void {
+    if (!this.releaseIntentRecordIsPresent(id)) {
+      return;
+    }
     for (let attempt = 0; attempt < 16; attempt += 1) {
+      if (!this.releaseIntentRecordIsPresent(id)) {
+        return;
+      }
       const intents = new Set(this.readReleaseIntentManifestIds());
       if (intents.has(id)) return;
       intents.add(id);
@@ -684,36 +760,235 @@ export class ShownStore {
         this.storage,
         () => {
           const entries = this.readPruneMaybePersist();
+          if (this.pendingReleaseIds.has(id)) {
+            const releaseAction = this.evaluateDeferredRelease(id, entries);
+            if (releaseAction === 'abort') {
+              this.pendingReleaseIds.delete(id);
+              this.pendingReleaseIntentUnpublished.delete(id);
+              this.cache = new Set(this.entryIds(entries));
+              return;
+            }
+            if (releaseAction === 'done') {
+              this.pendingReleaseIds.delete(id);
+              this.pendingReleaseIntentUnpublished.delete(id);
+              this.clearReleaseIntent(id);
+              this.cache = new Set(this.entryIds(entries));
+              return;
+            }
+          }
           entries.delete(id);
           this.cache = new Set(this.entryIds(entries));
           if (!this.writeEntries(entries)) {
-            this.recordReleaseIntentBestEffort(id);
-            this.pendingReleaseIds.add(id);
-            this.scheduleReleaseRetry();
-            this.cache = null;
+            this.queueDeferredRelease(id);
             return;
           }
           this.pendingReleaseIds.delete(id);
+          this.pendingReleaseIntentUnpublished.delete(id);
           this.clearReleaseIntent(id);
         },
         () => {
-          this.recordReleaseIntentBestEffort(id);
-          this.pendingReleaseIds.add(id);
-          this.scheduleReleaseRetry();
-          this.cache = null;
+          this.queueDeferredRelease(id);
         }
       );
     } catch {
-      this.recordReleaseIntentBestEffort(id);
-      this.pendingReleaseIds.add(id);
-      this.scheduleReleaseRetry();
-      this.cache = null;
+      this.queueDeferredRelease(id);
     }
   }
 
   private cancelPendingRelease(id: string): void {
+    if (!this.pendingReleaseIds.has(id)) {
+      return;
+    }
     this.pendingReleaseIds.delete(id);
+    this.pendingReleaseIntentUnpublished.delete(id);
     this.clearReleaseIntent(id);
+  }
+
+  private hasDurableReleaseIntent(id: string): boolean {
+    if (this.readReleaseIntentManifestIds().includes(id)) return true;
+    try {
+      return this.storage.getItem(this.releaseIntentRecordKey(id)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Deferred releases may only remove storage when a durable rollback intent still exists.
+   * If another tab consumed the intent and claimed the popup, abandon the stale retry.
+   */
+  private evaluateDeferredRelease(
+    id: string,
+    entries: Map<string, number>
+  ): 'proceed' | 'abort' | 'done' {
+    if (!entries.has(id)) return 'done';
+    if (this.hasDurableReleaseIntent(id)) return 'proceed';
+    if (this.pendingReleaseIntentUnpublished.has(id)) return 'proceed';
+    return 'abort';
+  }
+
+  private bfcacheEarnedStageId(workspaceId: string, playerId: string, popupId: string): string {
+    return encodeURIComponent(`${workspaceId}|${playerId}|${popupId}`);
+  }
+
+  private decodeBfcacheEarnedStageId(
+    stageId: string
+  ): { workspaceId: string; playerId: string; popupId: string } | null {
+    const decoded = decodeURIComponent(stageId);
+    const parts = decoded.split('|');
+    if (parts.length !== 3) return null;
+    return { workspaceId: parts[0]!, playerId: parts[1]!, popupId: parts[2]! };
+  }
+
+  private bfcacheEarnedRecordKey(stageId: string): string {
+    return `${ShownStore.BFCACHE_EARNED_IMPRESSION_KEY}.${stageId}`;
+  }
+
+  private readBfcacheEarnedManifestIds(): string[] {
+    return readJsonArray<unknown>(this.storage, ShownStore.BFCACHE_EARNED_IMPRESSIONS_MANIFEST_KEY).filter(
+      (id): id is string => typeof id === 'string' && id.length > 0
+    );
+  }
+
+  private writeBfcacheEarnedManifestIds(ids: string[]): void {
+    if (ids.length === 0) {
+      try {
+        this.storage.removeItem(ShownStore.BFCACHE_EARNED_IMPRESSIONS_MANIFEST_KEY);
+      } catch {
+        // Best-effort.
+      }
+      return;
+    }
+    writeJsonArray(this.storage, ShownStore.BFCACHE_EARNED_IMPRESSIONS_MANIFEST_KEY, ids);
+  }
+
+  private mergeBfcacheEarnedManifest(stageId: string): void {
+    const ids = new Set(this.readBfcacheEarnedManifestIds());
+    if (ids.has(stageId)) return;
+    ids.add(stageId);
+    this.writeBfcacheEarnedManifestIds([...ids]);
+  }
+
+  stageBfcacheEarnedImpression(payload: {
+    workspaceId: string;
+    playerId: string;
+    apiKey: string;
+    baseUrl: string;
+    playerToken: string;
+    earnedImpressionAt: string;
+    popup: {
+      id: string;
+      trackingId: string;
+      createdAt: string;
+      expiresAt?: string | null;
+      content: unknown;
+    };
+  }): void {
+    try {
+      const stageId = this.bfcacheEarnedStageId(
+        payload.workspaceId,
+        payload.playerId,
+        payload.popup.id
+      );
+      if (!writeJsonObject(this.storage, this.bfcacheEarnedRecordKey(stageId), payload)) return;
+      this.mergeBfcacheEarnedManifest(stageId);
+    } catch {
+      // Best-effort; in-memory finalize may still complete in this document.
+    }
+  }
+
+  readStagedBfcacheEarnedImpression(
+    workspaceId: string,
+    playerId: string
+  ): {
+    workspaceId: string;
+    playerId: string;
+    apiKey: string;
+    baseUrl: string;
+    playerToken: string;
+    earnedImpressionAt: string;
+    popup: {
+      id: string;
+      trackingId: string;
+      createdAt: string;
+      expiresAt?: string | null;
+      content: unknown;
+    };
+  } | null {
+    for (const stageId of this.readBfcacheEarnedManifestIds()) {
+      const decoded = this.decodeBfcacheEarnedStageId(stageId);
+      if (!decoded) continue;
+      if (decoded.workspaceId !== workspaceId || decoded.playerId !== playerId) continue;
+      const raw = readJsonObject<unknown>(this.storage, this.bfcacheEarnedRecordKey(stageId));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const record = raw as Record<string, unknown>;
+      if (record.workspaceId !== workspaceId || record.playerId !== playerId) continue;
+      if (
+        typeof record.apiKey !== 'string' ||
+        typeof record.baseUrl !== 'string' ||
+        typeof record.playerToken !== 'string' ||
+        typeof record.earnedImpressionAt !== 'string'
+      ) {
+        continue;
+      }
+      const popup = record.popup;
+      if (typeof popup !== 'object' || popup === null || Array.isArray(popup)) continue;
+      const p = popup as Record<string, unknown>;
+      if (
+        typeof p.id !== 'string' ||
+        typeof p.trackingId !== 'string' ||
+        typeof p.createdAt !== 'string'
+      ) {
+        continue;
+      }
+      return {
+        workspaceId,
+        playerId,
+        apiKey: record.apiKey,
+        baseUrl: record.baseUrl,
+        playerToken: record.playerToken,
+        earnedImpressionAt: record.earnedImpressionAt,
+        popup: {
+          id: p.id,
+          trackingId: p.trackingId,
+          createdAt: p.createdAt,
+          expiresAt: typeof p.expiresAt === 'string' || p.expiresAt === null ? p.expiresAt : undefined,
+          content: p.content ?? { version: 1, layout: 'modal', size: 'md', title: '' }
+        }
+      };
+    }
+    return null;
+  }
+
+  clearStagedBfcacheEarnedImpression(scope?: {
+    workspaceId: string;
+    playerId: string;
+    popupId?: string;
+  }): void {
+    try {
+      const manifest = this.readBfcacheEarnedManifestIds();
+      const remaining: string[] = [];
+      for (const stageId of manifest) {
+        const decoded = this.decodeBfcacheEarnedStageId(stageId);
+        if (!decoded) {
+          remaining.push(stageId);
+          continue;
+        }
+        const matchesScope =
+          !scope ||
+          (decoded.workspaceId === scope.workspaceId &&
+            decoded.playerId === scope.playerId &&
+            (!scope.popupId || scope.popupId === decoded.popupId));
+        if (matchesScope) {
+          this.storage.removeItem(this.bfcacheEarnedRecordKey(stageId));
+        } else {
+          remaining.push(stageId);
+        }
+      }
+      this.writeBfcacheEarnedManifestIds(remaining);
+    } catch {
+      // Best-effort.
+    }
   }
 
   private scheduleReleaseRetry(): void {
@@ -949,13 +1224,24 @@ export class EventQueue {
               return false;
             }
 
+            assertHoldsMutationLock(this.storage);
             if (!this.readQueue().some((item) => item.id === record.id)) {
               continue;
             }
 
             this.clearForegroundMemoryEvent(owner, event);
             this.foregroundDeliveryScheduledKeys.delete(this.enqueueRetryKey(event, owner));
-            this.writeTracked([...tracked, dedupeKey]);
+            assertHoldsMutationLock(this.storage);
+            if (!this.writeTracked([...tracked, dedupeKey])) {
+              continue;
+            }
+            assertHoldsMutationLock(this.storage);
+            if (!this.readQueue().some((item) => item.id === record.id)) {
+              continue;
+            }
+            if (!this.readTracked().includes(dedupeKey)) {
+              continue;
+            }
             logDebug(`queued ${event.type} ${event.trackingId}`);
             return true;
           }
@@ -1103,6 +1389,7 @@ export class EventQueue {
       this.foregroundDeliveryScheduledKeys.delete(retryKey);
       this.clearForegroundMemoryEvent(owner, event);
     }
+    this.removePersistedQueueCopies(owner, events);
     try {
       withSyncStorageLock(this.storage, () => {
         const tracked = this.readTracked();
@@ -1114,6 +1401,38 @@ export class EventQueue {
       });
     } catch {
       logDebug('could not persist tracked keys after memory-backed delivery');
+    }
+  }
+
+  /** Drops queue rows promoted while the same event was already in flight via memory orphans. */
+  private removePersistedQueueCopies(
+    owner: { workspaceId: string; playerId: string },
+    events: PopupEvent[]
+  ): void {
+    if (events.length === 0) return;
+    const dedupeKeys = new Set(events.map((event) => `${event.trackingId}:${event.type}`));
+    try {
+      withSyncStorageLock(this.storage, () => {
+        const queue = this.readQueue();
+        const removedIds: string[] = [];
+        const next = queue.filter((item) => {
+          if (item.workspaceId !== owner.workspaceId || item.playerId !== owner.playerId) {
+            return true;
+          }
+          const key = `${item.event.trackingId}:${item.event.type}`;
+          if (!dedupeKeys.has(key)) return true;
+          removedIds.push(item.id);
+          return false;
+        });
+        if (removedIds.length === 0) return;
+        this.writeQueue(next);
+        for (const id of removedIds) {
+          this.inflightIds.delete(id);
+          this.handedOffIds.delete(id);
+        }
+      });
+    } catch {
+      logDebug('could not remove persisted queue copies after memory-backed delivery');
     }
   }
 
