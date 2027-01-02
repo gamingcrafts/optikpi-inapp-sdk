@@ -106,12 +106,12 @@ public class MediaParsingTest {
                   "image": { "url": "https://cdn.example/a.png" }
                 }
                 """));
-    assertNull(iabBackground.fullscreenBackground);
+    assertEquals(PopupFullscreenBackground.color, iabBackground.fullscreenBackground);
     assertFalse(iabBackground.usesDisplayedFullBleedBackgroundMedia());
     assertFalse(iabBackground.drawsImage());
     assertFalse(iabBackground.rendersVideoMedia());
 
-    PopupContent staleColorFlag =
+    PopupContent colorBackgroundModal =
         PopupContent.tryParse(
             new JSONObject(
                 """
@@ -124,9 +124,149 @@ public class MediaParsingTest {
                   "overlay": { "mode": "solid", "color": "#000000" }
                 }
                 """));
-    assertNotNull(staleColorFlag);
-    assertNull(staleColorFlag.fullscreenBackground);
-    assertTrue(staleColorFlag.usesDisplayedFullBleedBackgroundMedia());
+    assertNotNull(colorBackgroundModal);
+    assertEquals(PopupFullscreenBackground.color, colorBackgroundModal.fullscreenBackground);
+    assertFalse(colorBackgroundModal.usesDisplayedFullBleedBackgroundMedia());
+  }
+
+  @Test
+  public void fullscreenBackgroundVideoAndMediaOnlyFlags() throws Exception {
+    PopupContent videoBackground =
+        PopupContent.tryParse(
+            new JSONObject(
+                """
+                {
+                  "layout": "modal",
+                  "mediaPlacement": "background",
+                  "fullscreenBackground": "video",
+                  "video": { "url": "https://cdn.example/clip.mp4" },
+                  "overlay": { "mode": "solid", "color": "#000000" }
+                }
+                """));
+    assertNotNull(videoBackground);
+    assertEquals(PopupFullscreenBackground.video, videoBackground.resolveFullscreenBackground());
+    assertTrue(videoBackground.usesDisplayedFullBleedBackgroundMedia());
+    assertEquals(
+        "https://cdn.example/clip.mp4",
+        videoBackground.resolveChannelFullBleedCoverMedia().video.url);
+
+    PopupContent legacyVideoOnly =
+        PopupContent.tryParse(
+            new JSONObject(
+                """
+                {
+                  "layout": "fullscreen",
+                  "fullscreenBackground": "image",
+                  "video": { "url": "https://cdn.example/legacy-bg.mp4" }
+                }
+                """));
+    assertNotNull(legacyVideoOnly);
+    assertTrue(legacyVideoOnly.usesDisplayedFullBleedBackgroundMedia());
+    assertEquals(
+        "https://cdn.example/legacy-bg.mp4",
+        legacyVideoOnly.resolveChannelFullBleedCoverMedia().video.url);
+    assertNull(legacyVideoOnly.resolveChannelFullBleedCoverMedia().image);
+
+    PopupContent posterAndStill =
+        PopupContent.tryParse(
+            new JSONObject(
+                """
+                {
+                  "layout": "modal",
+                  "mediaPlacement": "background",
+                  "fullscreenBackground": "video",
+                  "image": { "url": "https://cdn.example/still.png" },
+                  "video": {
+                    "url": "https://cdn.example/clip.mp4",
+                    "posterUrl": "https://cdn.example/poster.png"
+                  },
+                  "overlay": { "mode": "solid", "color": "#000000" }
+                }
+                """));
+    assertNotNull(posterAndStill);
+    assertEquals(
+        "https://cdn.example/still.png",
+        posterAndStill.resolveChannelFullBleedCoverMedia().image.url);
+    assertEquals(
+        "https://cdn.example/poster.png",
+        posterAndStill.resolveChannelFullBleedCoverMedia().video.posterUrl);
+
+    PopupContent mediaOnly =
+        PopupContent.tryParse(
+            new JSONObject(
+                """
+                {
+                  "layout": "modal",
+                  "showTextAndButtons": false,
+                  "mediaPlacement": "background",
+                  "image": { "url": "https://cdn.example/a.png" },
+                  "title": "Hidden"
+                }
+                """));
+    assertNotNull(mediaOnly);
+    assertFalse(mediaOnly.resolveShowTextAndButtons());
+    assertTrue(mediaOnly.isMediaOnlyTapTarget());
+  }
+
+  @Test
+  public void colorOnlyFullscreenDoesNotPrefetchHiddenAttachments() throws Exception {
+    PopupContent colorOnly =
+        PopupContent.tryParse(
+            new JSONObject(
+                """
+                {
+                  "layout": "fullscreen",
+                  "mediaPlacement": "background",
+                  "fullscreenBackground": "color",
+                  "image": { "url": "https://cdn.example/hidden.png" },
+                  "video": {
+                    "url": "https://cdn.example/hidden.mp4",
+                    "posterUrl": "https://cdn.example/hidden-poster.png"
+                  }
+                }
+                """));
+    assertNotNull(colorOnly);
+    assertFalse(colorOnly.usesDisplayedFullBleedBackgroundMedia());
+    assertFalse(colorOnly.rendersVideoMedia());
+    assertFalse(colorOnly.drawsImage());
+    assertNull(OptikpiInAppController.imagePrefetchUrl(colorOnly));
+  }
+
+  @Test
+  public void textOnlyLegacyModalHasStackedPlacementButNoMedia() throws Exception {
+    PopupContent textOnly =
+        PopupContent.tryParse(
+            new JSONObject(
+                """
+                {
+                  "layout": "modal",
+                  "title": "Hello"
+                }
+                """));
+    assertNotNull(textOnly);
+    assertTrue(textOnly.usesLegacyStackedPopup());
+    assertFalse(textOnly.hasMedia());
+  }
+
+  @Test
+  public void undeliverableExplicitVideoBackgroundIsNotLegacyStacked() throws Exception {
+    PopupContent modalVideoBackgroundNoUrl =
+        PopupContent.tryParse(
+            new JSONObject(
+                """
+                {
+                  "layout": "modal",
+                  "size": "md",
+                  "mediaPlacement": "background",
+                  "fullscreenBackground": "video",
+                  "image": { "url": "https://cdn.example/still.png" },
+                  "overlay": { "mode": "solid", "color": "#000000" }
+                }
+                """));
+    assertNotNull(modalVideoBackgroundNoUrl);
+    assertFalse(modalVideoBackgroundNoUrl.usesLegacyStackedPopup());
+    assertFalse(modalVideoBackgroundNoUrl.usesDisplayedFullBleedBackgroundMedia());
+    assertTrue(modalVideoBackgroundNoUrl.hasMedia());
   }
 
   @Test
@@ -203,9 +343,9 @@ public class MediaParsingTest {
                 }
                 """));
     assertNotNull(classic);
-    assertTrue(classic.rendersVideoMedia());
+    assertFalse(classic.rendersVideoMedia());
     assertEquals("https://cdn.example/poster.jpg", classic.getEffectiveVideoPosterUrl());
-    assertTrue(classic.drawsImage());
+    assertFalse(classic.drawsImage());
 
     PopupContent media =
         PopupContent.tryParse(

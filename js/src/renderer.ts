@@ -105,6 +105,200 @@ function createCloseIconSvg(doc: Document): SVGSVGElement {
 
 type ImageTapAction = { type: 'url'; value: string; openInNewTab: boolean };
 
+function resolveVideoPosterUrl(
+  video: { posterUrl?: string },
+  stillImage?: { url: string }
+): string | undefined {
+  const explicit = video.posterUrl?.trim();
+  if (explicit && !explicit.startsWith('gradient:')) {
+    return explicit;
+  }
+  const still = stillImage?.url?.trim();
+  if (still && !still.startsWith('gradient:')) {
+    return still;
+  }
+  return undefined;
+}
+
+const STILL_IMAGE_PREFETCH_MS = 8000;
+
+const MIN_VIDEO_REVEAL_SEC = 0.2;
+
+function bindVideoPosterReveal(videoEl: HTMLVideoElement, posterOverlay: HTMLElement | null): void {
+  let revealed = false;
+  const reveal = () => {
+    if (revealed) {
+      return;
+    }
+    revealed = true;
+    videoEl.classList.add('optikpi-media-video--playing');
+    window.setTimeout(() => {
+      if (posterOverlay?.isConnected) {
+        posterOverlay.remove();
+      }
+    }, 100);
+  };
+  const isShortClip = () => {
+    const duration = videoEl.duration;
+    return Number.isFinite(duration) && duration > 0 && duration < MIN_VIDEO_REVEAL_SEC;
+  };
+  const maybeRevealFromPlayhead = () => {
+    if (isShortClip()) {
+      reveal();
+      return;
+    }
+    if (videoEl.currentTime >= MIN_VIDEO_REVEAL_SEC) {
+      reveal();
+    }
+  };
+  const requestFrame =
+    typeof videoEl.requestVideoFrameCallback === 'function'
+      ? videoEl.requestVideoFrameCallback.bind(videoEl)
+      : null;
+  if (requestFrame) {
+    const waitForPaintedFrame = () => {
+      if (revealed) return;
+      requestFrame(() => {
+        reveal();
+      });
+    };
+    videoEl.addEventListener('playing', () => {
+      waitForPaintedFrame();
+    });
+  }
+  videoEl.addEventListener('loadedmetadata', maybeRevealFromPlayhead);
+  videoEl.addEventListener('playing', maybeRevealFromPlayhead);
+  videoEl.addEventListener('timeupdate', maybeRevealFromPlayhead);
+}
+
+function preloadStillImage(win: Window, url: string, timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    const img = win.document.createElement('img');
+    let settled = false;
+    const done = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve();
+    };
+    const timer = win.setTimeout(done, timeoutMs);
+    img.onload = () => {
+      win.clearTimeout(timer);
+      done();
+    };
+    img.onerror = () => {
+      win.clearTimeout(timer);
+      done();
+    };
+    img.src = url;
+  });
+}
+
+/** Poster and still URLs to preload before showing (mirrors Flutter `_prefetchPopupStillImages`). */
+export function collectResolvedWebPopupStillImageUrls(popup: ResolvedWebPopup): string[] {
+  if (!popup.showMedia) {
+    return [];
+  }
+  const urls = new Set<string>();
+  if (popup.video?.url) {
+    const poster = resolveVideoPosterUrl(popup.video, popup.image);
+    if (poster) {
+      urls.add(poster);
+    }
+  }
+  const still = popup.image?.url?.trim();
+  if (still && !still.startsWith('gradient:')) {
+    urls.add(still);
+  }
+  return [...urls];
+}
+
+export function prefetchResolvedWebPopupStillImages(
+  popup: ResolvedWebPopup,
+  win: Window = globalThis.window,
+  timeoutMs = STILL_IMAGE_PREFETCH_MS
+): Promise<void> {
+  const urls = collectResolvedWebPopupStillImageUrls(popup);
+  if (urls.length === 0) {
+    return Promise.resolve();
+  }
+  return Promise.all(urls.map((url) => preloadStillImage(win, url, timeoutMs))).then(() => undefined);
+}
+
+/**
+ * Layers still (optional), autoplay video, and a poster image that stays on top until the first frame.
+ */
+function mountAutoplayVideo(
+  doc: Document,
+  mediaHost: HTMLElement,
+  video: NonNullable<ResolvedWebPopup['video']>,
+  stillImage: ResolvedWebPopup['image'],
+  attachTap: ((el: HTMLElement, mediaLabel?: string) => void) | undefined,
+  onVideoError: () => void,
+  onBackingLost?: () => void
+): void {
+  const posterUrl = resolveVideoPosterUrl(video, stillImage);
+  const stack = doc.createElement('div');
+  stack.className = 'optikpi-media-stack';
+  stack.setAttribute('data-testid', 'optikpi-media-stack');
+  mediaHost.appendChild(stack);
+
+  let backingAvailable = false;
+  if (stillImage?.url) {
+    backingAvailable = true;
+    const backingEl = createStillImageElement(doc, stillImage, () => {
+      backingAvailable = false;
+      onBackingLost?.();
+    });
+    backingEl.classList.add('optikpi-media-backing');
+    attachTap?.(backingEl, stillImage.alt);
+    stack.appendChild(backingEl);
+  }
+
+  const videoEl = doc.createElement('video');
+  videoEl.src = video.url;
+  if (posterUrl) {
+    videoEl.poster = posterUrl;
+  }
+  videoEl.preload = 'auto';
+  videoEl.autoplay = true;
+  videoEl.muted = true;
+  videoEl.loop = video.loop;
+  videoEl.playsInline = true;
+  videoEl.setAttribute('autoplay', '');
+  videoEl.setAttribute('muted', '');
+  if (video.loop) {
+    videoEl.setAttribute('loop', '');
+  }
+  videoEl.setAttribute('playsinline', '');
+  videoEl.setAttribute('data-testid', 'optikpi-video');
+  videoEl.className = 'optikpi-media optikpi-media-video';
+  attachTap?.(videoEl, stillImage?.alt);
+
+  let posterOverlay: HTMLElement | null = null;
+  if (posterUrl) {
+    posterOverlay = createStillImageElement(doc, { url: posterUrl, alt: stillImage?.alt ?? '' });
+    posterOverlay.classList.add('optikpi-video-poster');
+    attachTap?.(posterOverlay, stillImage?.alt);
+  }
+
+  videoEl.addEventListener('error', () => {
+    if (!videoEl.isConnected) {
+      return;
+    }
+    videoEl.remove();
+    posterOverlay?.remove();
+    onVideoError();
+  });
+
+  bindVideoPosterReveal(videoEl, posterOverlay);
+  stack.appendChild(videoEl);
+  if (posterOverlay) {
+    stack.appendChild(posterOverlay);
+  }
+}
+
 /**
  * Appends cover image or video (with optional still backing) inside `mediaHost`.
  */
@@ -116,58 +310,27 @@ function appendCoverMediaToHost(
   onNoMedia: () => void
 ): void {
   if (popup.video?.url) {
-    const stillImage = popup.image;
-    const posterUrl = popup.video.posterUrl?.trim() || stillImage?.url?.trim() || undefined;
-
     let videoFailed = false;
-    let backingImageAvailable = false;
-    let videoParent: HTMLElement = mediaHost;
-
-    if (stillImage?.url) {
-      const stack = doc.createElement('div');
-      stack.className = 'optikpi-media-stack';
-      stack.setAttribute('data-testid', 'optikpi-media-stack');
-      backingImageAvailable = true;
-      const backingEl = createStillImageElement(doc, stillImage, () => {
+    let backingImageAvailable = Boolean(popup.image?.url);
+    mountAutoplayVideo(
+      doc,
+      mediaHost,
+      popup.video,
+      popup.image,
+      attachTap,
+      () => {
+        videoFailed = true;
+        if (!backingImageAvailable) {
+          onNoMedia();
+        }
+      },
+      () => {
         backingImageAvailable = false;
-        if (videoFailed) onNoMedia();
-      });
-      attachTap(backingEl, stillImage.alt);
-      stack.appendChild(backingEl);
-      mediaHost.appendChild(stack);
-      videoParent = stack;
-    }
-
-    const videoEl = doc.createElement('video');
-    videoEl.src = popup.video.url;
-    if (posterUrl) {
-      videoEl.poster = posterUrl;
-    }
-    videoEl.preload = 'auto';
-    videoEl.autoplay = true;
-    videoEl.muted = true;
-    videoEl.loop = popup.video.loop;
-    videoEl.playsInline = true;
-    videoEl.setAttribute('autoplay', '');
-    videoEl.setAttribute('muted', '');
-    if (popup.video.loop) {
-      videoEl.setAttribute('loop', '');
-    }
-    videoEl.setAttribute('playsinline', '');
-    videoEl.setAttribute('data-testid', 'optikpi-video');
-    videoEl.className = 'optikpi-media';
-    attachTap(videoEl, stillImage?.alt);
-
-    videoEl.addEventListener('error', () => {
-      if (!videoEl.isConnected) return;
-      videoFailed = true;
-      videoEl.remove();
-      if (!backingImageAvailable) {
-        onNoMedia();
+        if (videoFailed) {
+          onNoMedia();
+        }
       }
-    });
-
-    videoParent.appendChild(videoEl);
+    );
     return;
   }
 
@@ -351,6 +514,8 @@ const SHADOW_STYLES = `
 .optikpi-media-stack {
   position: absolute;
   inset: 0;
+  z-index: 0;
+  isolation: isolate;
 }
 .optikpi-media {
   position: absolute;
@@ -360,6 +525,21 @@ const SHADOW_STYLES = `
   object-fit: cover;
   object-position: center;
   display: block;
+}
+.optikpi-media-backing {
+  z-index: 0;
+}
+.optikpi-media-video {
+  z-index: 1;
+  background: transparent;
+  opacity: 0;
+}
+.optikpi-media-video.optikpi-media-video--playing {
+  opacity: 1;
+}
+.optikpi-video-poster {
+  z-index: 2;
+  pointer-events: auto;
 }
 .optikpi-media-tappable {
   cursor: pointer;
@@ -372,6 +552,7 @@ const SHADOW_STYLES = `
   position: absolute;
   inset: 0;
   pointer-events: none;
+  z-index: 1;
 }
 .optikpi-close {
   position: absolute;
@@ -550,34 +731,7 @@ export function renderImageOnlyPopup(
   };
 
   if (popup.video?.url) {
-    const stillImage = popup.image;
-    const posterUrl = popup.video.posterUrl?.trim() || stillImage?.url?.trim() || undefined;
-    let mediaHost: HTMLElement = modal;
-    if (stillImage?.url) {
-      const stack = doc.createElement('div');
-      stack.className = 'optikpi-media-stack';
-      const backingEl = createStillImageElement(doc, stillImage);
-      attachTap(backingEl, stillImage.alt);
-      stack.appendChild(backingEl);
-      modal.appendChild(stack);
-      mediaHost = stack;
-    }
-    const videoEl = doc.createElement('video');
-    videoEl.src = popup.video.url;
-    if (posterUrl) videoEl.poster = posterUrl;
-    videoEl.preload = 'auto';
-    videoEl.autoplay = true;
-    videoEl.muted = true;
-    videoEl.loop = popup.video.loop;
-    videoEl.playsInline = true;
-    videoEl.className = 'optikpi-media';
-    videoEl.setAttribute('data-testid', 'optikpi-video');
-    attachTap(videoEl, stillImage?.alt);
-    videoEl.addEventListener('error', () => {
-      if (!videoEl.isConnected) return;
-      videoEl.remove();
-    });
-    mediaHost.appendChild(videoEl);
+    mountAutoplayVideo(doc, modal, popup.video, popup.image, attachTap, () => undefined);
   } else if (popup.image?.url) {
     const imgEl = createStillImageElement(doc, popup.image);
     attachTap(imgEl, popup.image.alt);
@@ -754,8 +908,8 @@ export function renderModalPopup(
     appendCoverMediaToHost(doc, modal, popup, attachTap, enterNoMediaState);
   }
 
-  // Media overlay
-  if (popup.showMedia && popup.overlay) {
+  // Media overlay (skip at 0% — avoids compositing glitches over video/poster)
+  if (popup.showMedia && popup.overlay && popup.overlay.opacity > 0) {
     mediaOverlayEl = doc.createElement('div');
     mediaOverlayEl.className = 'optikpi-overlay';
     mediaOverlayEl.setAttribute('data-testid', 'optikpi-overlay');

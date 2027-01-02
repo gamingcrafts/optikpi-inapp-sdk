@@ -76,6 +76,8 @@ public final class OptikpiInAppController {
   private volatile boolean inForeground = false;
   private Runnable flushTimer;
   private int testCount;
+  /** Bumped on every {@link #showTest}; stale prefetch completions must not replace a newer preview. */
+  private volatile int testPreviewGeneration;
 
   private volatile String route;
   private volatile int visit;
@@ -780,10 +782,19 @@ public final class OptikpiInAppController {
   }
 
   public void showTest(PopupContent content) {
-    runOnMain(() -> showTestOnMain(content));
+    final int requestGeneration = ++testPreviewGeneration;
+    if (stillImagePrefetchUrls(content).isEmpty()) {
+      runOnMain(() -> showTestOnMainIfCurrent(requestGeneration, content));
+      return;
+    }
+    workers.execute(
+        () -> {
+          prefetchPopupStillImages(content);
+          runOnMain(() -> showTestOnMainIfCurrent(requestGeneration, content));
+        });
   }
 
-  private static String imagePrefetchUrl(PopupContent content) {
+  static String imagePrefetchUrl(PopupContent content) {
     String waitUrl = null;
     if (content.rendersVideoMedia()) {
       waitUrl = content.getEffectiveVideoPosterUrl();
@@ -797,21 +808,33 @@ public final class OptikpiInAppController {
   }
 
   private void prefetchPopupImages(InAppPopup popup) {
-    PopupContent content = popup.content;
-    String waitUrl = imagePrefetchUrl(content);
+    prefetchPopupStillImages(popup.content);
+  }
+
+  private static java.util.LinkedHashSet<String> stillImagePrefetchUrls(PopupContent content) {
+    java.util.LinkedHashSet<String> urls = new java.util.LinkedHashSet<>();
     if (content.rendersVideoMedia()) {
       String poster = content.getEffectiveVideoPosterUrl();
-      if (content.image != null
-          && !content.image.isGradient()
-          && poster != null
-          && !poster.startsWith("gradient:")
-          && !poster.equals(content.image.url)) {
-        images.load(content.image.url);
+      if (poster != null && !poster.startsWith("gradient:")) {
+        urls.add(poster);
       }
     }
-    if (waitUrl != null) {
-      images.awaitLoad(waitUrl, IMAGE_WAIT_MS);
+    if (content.drawsImage() && content.image != null && !content.image.isGradient()) {
+      urls.add(content.image.url);
     }
+    return urls;
+  }
+
+  private void prefetchPopupStillImages(PopupContent content) {
+    images.awaitLoads(stillImagePrefetchUrls(content), IMAGE_WAIT_MS);
+  }
+
+  private void showTestOnMainIfCurrent(int requestGeneration, PopupContent content) {
+    if (requestGeneration != testPreviewGeneration) {
+      InAppLog.log("drop stale showTest preview");
+      return;
+    }
+    showTestOnMain(content);
   }
 
   private void showTestOnMain(PopupContent content) {
@@ -923,7 +946,7 @@ public final class OptikpiInAppController {
 
   private void tapImageOnMain(ActivePopup active) {
     PopupAction action = active.getContent().image != null ? active.getContent().image.tapAction : null;
-    if (action == null && active.getContent().layout != PopupLayout.imageOnly) {
+    if (action == null && !active.getContent().isMediaOnlyTapTarget()) {
       return;
     }
     if (!closeOnMain(active, false)) {

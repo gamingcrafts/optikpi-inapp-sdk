@@ -9,6 +9,7 @@ import {
   resolveWebOverlay,
   resolveMediaPlacement,
   resolveFullscreenBackground,
+  resolveChannelFullBleedCoverMedia,
   resolveWebPopup,
   resolveWebSize,
   resolveWebVideo,
@@ -55,6 +56,221 @@ describe('web resolution & sample fixtures', () => {
     expect(resolved.legacyStacked).toBe(true);
     expect(resolved.showMedia).toBe(false);
     expect(resolved.contentLevel).toBe(2);
+  });
+
+  it('honors explicit color fullscreenBackground on modal with overlay and retained image', () => {
+    const legacyOverlayModal = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      size: 'md',
+      fullscreenBackground: 'color',
+      image: { url: 'https://cdn.example/hero.png' },
+      overlay: { mode: 'solid', color: '#000000', opacity: 0.5 },
+      title: 'Promo',
+      buttons: [{ label: 'Ok', style: 'primary', action: { type: 'dismiss' } }]
+    })!;
+    expect(legacyOverlayModal.fullscreenBackground).toBe('color');
+    expect(resolveMediaPlacement(legacyOverlayModal, 'web')).toBe('background');
+    const resolved = resolveWebPopup(legacyOverlayModal);
+    expect(resolved.legacyStacked).toBe(false);
+    expect(resolved.showMedia).toBe(false);
+    expect(resolved.overlay).not.toBeNull();
+  });
+
+  it('honors color fullscreenBackground on full-bleed modal parse', () => {
+    const content = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      size: 'md',
+      mediaPlacement: 'background',
+      fullscreenBackground: 'color',
+      image: { url: 'https://cdn.example/a.png' },
+      overlay: { mode: 'solid', color: '#000000' }
+    });
+    expect(content?.fullscreenBackground).toBe('color');
+    expect(usesDisplayedFullBleedBackgroundMedia(content!, 'web')).toBe(false);
+  });
+
+  it('resolves video background and media-only Web modals', () => {
+    const videoBackground = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      size: 'md',
+      webMediaPlacement: 'background',
+      webFullscreenBackground: 'video',
+      webVideo: { url: 'https://cdn.example/clip.mp4' },
+      overlay: { mode: 'solid', color: '#000000' }
+    });
+    expect(videoBackground).not.toBeNull();
+    expect(resolveFullscreenBackground(videoBackground!, 'web')).toBe('video');
+    expect(resolveChannelFullBleedCoverMedia(videoBackground!, 'web').video?.url).toBe(
+      'https://cdn.example/clip.mp4'
+    );
+
+    const mediaOnly = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      webLayout: 'modal',
+      webShowTextAndButtons: false,
+      webMediaPlacement: 'background',
+      webFullscreenBackground: 'image',
+      image: {
+        url: 'https://cdn.example/a.png',
+        webTapAction: { type: 'url', value: 'https://example.com/promo' }
+      },
+      title: 'Hidden'
+    });
+    expect(mediaOnly).not.toBeNull();
+    const resolved = resolveWebPopup(mediaOnly!);
+    expect(resolved.title).toBeUndefined();
+    expect(resolved.buttons).toHaveLength(0);
+    expect(resolved.showMedia).toBe(true);
+    expect(resolved.imageTapAction?.value).toBe('https://example.com/promo');
+  });
+
+  it('delivers legacy image-mode fullscreen with video-only payloads', () => {
+    const legacyVideoOnly = parsePopupContent({
+      version: 1,
+      layout: 'fullscreen',
+      fullscreenBackground: 'image',
+      video: { url: 'https://cdn.example/legacy-bg.mp4' }
+    })!;
+    expect(usesDisplayedFullBleedBackgroundMedia(legacyVideoOnly, 'mobile')).toBe(true);
+    const cover = resolveChannelFullBleedCoverMedia(legacyVideoOnly, 'mobile');
+    expect(cover.video?.url).toBe('https://cdn.example/legacy-bg.mp4');
+    expect(cover.image).toBeUndefined();
+  });
+
+  it('uses Web image background without inheriting mobile video on full-bleed modal', () => {
+    const webImageNativeVideo = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      size: 'md',
+      webMediaPlacement: 'background',
+      webFullscreenBackground: 'image',
+      fullscreenBackground: 'video',
+      webImage: { url: 'https://cdn.example/web-hero.png', alt: 'Web still' },
+      video: { url: 'https://cdn.example/mobile-only.mp4', loop: true },
+      overlay: { mode: 'solid', color: '#000000' }
+    })!;
+    expect(resolveFullscreenBackground(webImageNativeVideo, 'web')).toBe('image');
+    const cover = resolveChannelFullBleedCoverMedia(webImageNativeVideo, 'web');
+    expect(cover.image?.url).toBe('https://cdn.example/web-hero.png');
+    expect(cover.video).toBeUndefined();
+    expect(resolveWebPopup(webImageNativeVideo).video).toBeUndefined();
+  });
+
+  it('keeps still fallback separate from video poster in cover media', () => {
+    const withPosterAndStill = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      webMediaPlacement: 'background',
+      webFullscreenBackground: 'video',
+      image: { url: 'https://cdn.example/still.png', alt: 'Still' },
+      webVideo: {
+        url: 'https://cdn.example/clip.mp4',
+        posterUrl: 'https://cdn.example/poster.png'
+      },
+      overlay: { mode: 'solid', color: '#000000' }
+    })!;
+    const cover = resolveChannelFullBleedCoverMedia(withPosterAndStill, 'web');
+    expect(cover.image?.url).toBe('https://cdn.example/still.png');
+    expect(cover.video?.posterUrl).toBe('https://cdn.example/poster.png');
+  });
+
+  it('honors shared fullscreenBackground color on Web when webFullscreenBackground is unset', () => {
+    const sharedColorFullscreen = parsePopupContent({
+      version: 1,
+      layout: 'fullscreen',
+      size: 'md',
+      mediaPlacement: 'background',
+      fullscreenBackground: 'color',
+      title: 'Color only',
+      image: { url: 'https://cdn.example/unused.png' },
+      theme: {
+        background: '#FFFFFF',
+        text: '#101828',
+        primary: '#7F56D9',
+        overlayOpacity: 0.5,
+        radius: 16
+      },
+      buttons: [{ label: 'Ok', style: 'primary', action: { type: 'dismiss' } }]
+    })!;
+    expect(resolveFullscreenBackground(sharedColorFullscreen, 'web')).toBe('color');
+    expect(usesDisplayedFullBleedBackgroundMedia(sharedColorFullscreen, 'web')).toBe(false);
+    const resolved = resolveWebPopup(sharedColorFullscreen);
+    expect(resolved.showMedia).toBe(false);
+  });
+
+  it('does not show full-bleed Web media when webVideoDisabled and only shared video exists', () => {
+    const webVideoOff = parsePopupContent({
+      version: 1,
+      layout: 'fullscreen',
+      size: 'lg',
+      mediaPlacement: 'background',
+      fullscreenBackground: 'video',
+      webVideoDisabled: true,
+      video: { url: 'https://cdn.example/mobile-only.mp4', loop: true },
+      title: 'No Web video'
+    })!;
+    expect(usesDisplayedFullBleedBackgroundMedia(webVideoOff, 'web')).toBe(false);
+    const resolved = resolveWebPopup(webVideoOff);
+    expect(resolved.showMedia).toBe(false);
+    expect(resolved.video).toBeUndefined();
+    expect(resolved.image).toBeUndefined();
+  });
+
+  it('infers background placement for legacy mobile modals with overlay and no placement flags', () => {
+    const legacyOverlayModal = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      size: 'md',
+      image: { url: 'https://cdn.example/hero.png' },
+      overlay: { mode: 'solid', color: '#000000' },
+      title: 'Legacy full-bleed modal'
+    })!;
+    expect(resolveMediaPlacement(legacyOverlayModal, 'mobile')).toBe('background');
+    expect(usesDisplayedFullBleedBackgroundMedia(legacyOverlayModal, 'mobile')).toBe(true);
+  });
+
+  it('inherits shared video on Web for native IAB modals when Web fields configure media', () => {
+    const nativeIabWebModal = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      size: 'iab_300x250',
+      webLayout: 'modal',
+      webSize: 'lg',
+      webMediaPlacement: 'background',
+      webFullscreenBackground: 'video',
+      video: { url: 'https://cdn.example/shared.mp4', loop: true },
+      overlay: { mode: 'solid', color: '#000000' }
+    })!;
+    expect(resolveWebVideo(nativeIabWebModal)?.url).toBe('https://cdn.example/shared.mp4');
+    expect(resolveWebPopup(nativeIabWebModal).showMedia).toBe(true);
+  });
+
+  it('blocks legacy stacked band for webFullscreenBackground color on fullscreen rows', () => {
+    const colorOnlyFullscreen = parsePopupContent({
+      version: 1,
+      layout: 'fullscreen',
+      size: 'md',
+      title: 'Color only',
+      body: 'No band media',
+      webFullscreenBackground: 'color',
+      image: { url: 'https://cdn.example/unused.png' },
+      theme: {
+        background: '#FFFFFF',
+        text: '#101828',
+        primary: '#7F56D9',
+        overlayOpacity: 0.5,
+        radius: 16
+      },
+      buttons: [{ label: 'Ok', style: 'primary', action: { type: 'dismiss' } }]
+    })!;
+    expect(resolveMediaPlacement(colorOnlyFullscreen, 'web')).toBe('modal');
+    const resolved = resolveWebPopup(colorOnlyFullscreen);
+    expect(resolved.legacyStacked).toBe(false);
+    expect(resolved.showMedia).toBe(false);
   });
 
   it('treats legacy rows without placement or overlay as stacked (not full-bleed)', () => {

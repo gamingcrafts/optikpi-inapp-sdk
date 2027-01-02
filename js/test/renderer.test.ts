@@ -120,6 +120,7 @@ describe('Modal renderer (Shadow DOM)', () => {
     expect(backingBeforeError).not.toBeNull();
     expect(backingBeforeError!.src).toBe(sampleModalVideo.image.url);
     expect(video!.poster).toBe(sampleModalVideo.image.url);
+    expect(handle.shadowRoot.querySelector('.optikpi-video-poster')).not.toBeNull();
     expect(video!.preload).toBe('auto');
     expect(video!.muted).toBe(true);
     expect(video!.loop).toBe(true);
@@ -627,14 +628,42 @@ describe('Modal renderer (Shadow DOM)', () => {
     const modal = queryModalRoot(handle.shadowRoot)!;
     expect(modal.style.color).toBe('rgb(255, 255, 255)');
 
-    const img = handle.shadowRoot.querySelector<HTMLImageElement>('[data-testid="optikpi-image"]')!;
-    img.dispatchEvent(new Event('error'));
-
     const video = handle.shadowRoot.querySelector<HTMLVideoElement>('[data-testid="optikpi-video"]')!;
     video.dispatchEvent(new Event('error'));
 
+    const img = handle.shadowRoot.querySelector<HTMLImageElement>('[data-testid="optikpi-image"]')!;
+    img.dispatchEvent(new Event('error'));
+
     expect(modal.style.color).toBe('rgb(16, 24, 40)');
 
+    handle.destroy();
+  });
+
+  it('keeps the contrast overlay above full-bleed video layers', () => {
+    const content = parsePopupContent({
+      version: 1,
+      layout: 'modal',
+      size: 'md',
+      title: 'Video with overlay',
+      body: 'Copy',
+      image: { url: 'https://cdn.example/still.png', alt: 'still' },
+      video: { url: 'https://cdn.example/promo.mp4', loop: true },
+      overlay: { mode: 'solid', color: 'rgba(0,0,0,0.45)', opacity: 1 },
+      buttons: [],
+      ...fullBleedWebModalFields()
+    })!;
+    const handle = renderModalPopup(resolveWebPopup(content), {
+      onButtonClick: vi.fn(),
+      onImageTap: vi.fn(),
+      onDismiss: vi.fn()
+    });
+    const modal = queryModalRoot(handle.shadowRoot)!;
+    const stack = handle.shadowRoot.querySelector('.optikpi-media-stack');
+    const overlay = handle.shadowRoot.querySelector('[data-testid="optikpi-overlay"]');
+    expect(stack).not.toBeNull();
+    expect(overlay).not.toBeNull();
+    const childOrder = [...modal.children];
+    expect(childOrder.indexOf(overlay!)).toBeGreaterThan(childOrder.indexOf(stack!));
     handle.destroy();
   });
 
@@ -686,7 +715,8 @@ describe('Modal renderer (Shadow DOM)', () => {
         overlayOpacity: 0.5,
         radius: 16
       },
-      fullscreenBackground: 'color',
+      webFullscreenBackground: 'color',
+      webMediaPlacement: 'background',
       overlay: { mode: 'solid', color: '#000000', opacity: 1 },
       image: { url: 'https://cdn.example/unused.png', alt: 'unused' },
       buttons: [{ label: 'Ok', style: 'primary', action: { type: 'dismiss' } }]

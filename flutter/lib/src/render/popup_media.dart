@@ -30,6 +30,7 @@ class PopupImageView extends StatelessWidget {
     this.images,
     required this.placeholder,
     this.transparentPlaceholder = false,
+    this.transparentPlaceholderWhileLoading = false,
   });
 
   final PopupImage image;
@@ -40,6 +41,9 @@ class PopupImageView extends StatelessWidget {
 
   /// When true, renders nothing while loading or on error so an underlying fallback stays visible.
   final bool transparentPlaceholder;
+
+  /// When true, shows no tinted placeholder while bytes load (poster under an in-flight video).
+  final bool transparentPlaceholderWhileLoading;
 
   @override
   Widget build(BuildContext context) {
@@ -62,7 +66,14 @@ class PopupImageView extends StatelessWidget {
   }
 
   Widget _bitmap() {
-    final Widget empty =
+    final Widget loadingEmpty =
+        transparentPlaceholder || transparentPlaceholderWhileLoading
+            ? const SizedBox.shrink()
+            : ColoredBox(
+              color: placeholder.withValues(alpha: 0.08),
+              child: const SizedBox.expand(),
+            );
+    final Widget errorEmpty =
         transparentPlaceholder
             ? const SizedBox.shrink()
             : ColoredBox(
@@ -71,16 +82,26 @@ class PopupImageView extends StatelessWidget {
             );
     Widget draw(Uint8List? bytes) =>
         bytes == null
-            ? empty
+            ? loadingEmpty
             : Image.memory(
               bytes,
               fit: BoxFit.cover,
               gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => empty,
+              errorBuilder: (_, __, ___) => errorEmpty,
             );
     final cache = images;
     if (cache == null) {
-      return Image.network(image.url, fit: BoxFit.cover, errorBuilder: (_, __, ___) => empty);
+      return Image.network(
+        image.url,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => errorEmpty,
+        loadingBuilder:
+            transparentPlaceholderWhileLoading
+                ? (context, child, progress) =>
+                    progress == null ? child : loadingEmpty
+                : null,
+      );
     }
     final ready = cache.peek(image.url);
     if (ready != null) return SizedBox.expand(child: draw(ready));
@@ -108,7 +129,7 @@ class PopupVideoPlayer extends StatefulWidget {
     this.controllerFactory,
   });
 
-  static const Duration defaultStartupTimeout = Duration(seconds: 5);
+  static const Duration defaultStartupTimeout = Duration(seconds: 12);
 
   final PopupVideo video;
   final String? posterUrl;
@@ -126,17 +147,33 @@ class PopupVideoPlayer extends StatefulWidget {
 }
 
 class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBindingObserver {
+  /// Minimum playhead advance before treating decoder output as real (not a blank surface).
+  static const Duration _minPlayheadBeforeReveal = Duration(milliseconds: 80);
+  static const Duration _posterHoldAfterReveal = Duration(milliseconds: 120);
+
   VideoPlayerController? _controller;
   Timer? _startupTimer;
+  Timer? _posterHideTimer;
+  Timer? _playbackRevealFallbackTimer;
+  int _startupTimeouts = 0;
   bool _initialized = false;
   bool _hasFirstFrame = false;
+  bool _hidePoster = false;
   bool _failed = false;
   bool _isForeground = true;
   bool _pausedByLifecycle = false;
   bool _deferredAutoplay = false;
 
-  static bool _isForegroundState(AppLifecycleState? state) =>
-      state == null || state == AppLifecycleState.resumed;
+  /// Pause only when the app leaves the foreground; `inactive` (dialogs, transitions) keeps playing.
+  static bool _isForegroundState(AppLifecycleState? state) {
+    if (state == null) return true;
+    return switch (state) {
+      AppLifecycleState.resumed || AppLifecycleState.inactive => true,
+      AppLifecycleState.paused ||
+      AppLifecycleState.detached ||
+      AppLifecycleState.hidden => false,
+    };
+  }
 
   @override
   void initState() {
@@ -149,15 +186,29 @@ class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBinding
   @override
   void didUpdateWidget(covariant PopupVideoPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final posterChanged = oldWidget.posterUrl != widget.posterUrl;
+    final fallbackChanged = oldWidget.fallbackImage?.url != widget.fallbackImage?.url;
     if (oldWidget.video.url != widget.video.url || oldWidget.video.loop != widget.video.loop) {
       _disposeController();
       _initialized = false;
-      _hasFirstFrame = false;
+      _resetPosterVisibility();
       _failed = false;
       _pausedByLifecycle = false;
       _deferredAutoplay = false;
       _startController();
+    } else if (posterChanged || fallbackChanged) {
+      // Opacity / thumbnail edits reload the poster only — do not hide the playing video.
+      if (mounted) {
+        setState(() {});
+      }
     }
+  }
+
+  void _resetPosterVisibility() {
+    _hasFirstFrame = false;
+    _hidePoster = false;
+    _posterHideTimer?.cancel();
+    _posterHideTimer = null;
   }
 
   bool _isCompleted(VideoPlayerValue value) =>
@@ -200,6 +251,10 @@ class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBinding
   void _disposeController() {
     _startupTimer?.cancel();
     _startupTimer = null;
+    _posterHideTimer?.cancel();
+    _posterHideTimer = null;
+    _playbackRevealFallbackTimer?.cancel();
+    _playbackRevealFallbackTimer = null;
     final controller = _controller;
     _controller = null;
     if (controller == null) return;
@@ -211,8 +266,71 @@ class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBinding
     _startupTimer?.cancel();
     _startupTimer = Timer(widget.startupTimeout, () {
       if (!mounted || _failed || _hasFirstFrame || !identical(_controller, controller)) return;
+      final value = controller.value;
+      if (value.isInitialized && value.position >= _minPlayheadBeforeReveal) {
+        _revealVideo(controller);
+        return;
+      }
+      if (_startupTimeouts < 1) {
+        _startupTimeouts++;
+        unawaited(controller.play().then((_) => _scheduleStartupTimeout(controller)));
+        return;
+      }
       _reportError('video startup timed out: ${widget.video.url}');
     });
+  }
+
+  void _startPlaybackRevealFallback(VideoPlayerController controller) {
+    _playbackRevealFallbackTimer?.cancel();
+    _playbackRevealFallbackTimer = Timer(const Duration(milliseconds: 700), () {
+      if (!mounted || _failed || _hasFirstFrame || !identical(_controller, controller)) {
+        return;
+      }
+      final value = controller.value;
+      if (!value.isInitialized || value.size.width <= 0 || value.size.height <= 0) {
+        return;
+      }
+      if (value.position >= _minPlayheadBeforeReveal) {
+        _revealVideo(controller);
+        return;
+      }
+      // Some Android builds report isPlaying before the playhead moves.
+      if (value.isPlaying && !value.isBuffering) {
+        _playbackRevealFallbackTimer = Timer(const Duration(seconds: 2), () {
+          if (!mounted || _failed || _hasFirstFrame || !identical(_controller, controller)) {
+            return;
+          }
+          final later = controller.value;
+          if (later.isInitialized && later.isPlaying && !later.isBuffering) {
+            _revealVideo(controller);
+          }
+        });
+      }
+    });
+  }
+
+  void _revealVideo(VideoPlayerController controller) {
+    if (_hasFirstFrame || _failed) return;
+    _startupTimer?.cancel();
+    _startupTimer = null;
+    _playbackRevealFallbackTimer?.cancel();
+    _playbackRevealFallbackTimer = null;
+    _posterHideTimer?.cancel();
+    _posterHideTimer = null;
+    if (!mounted) return;
+    setState(() {
+      _hasFirstFrame = true;
+      _hidePoster = true;
+    });
+  }
+
+  void _nudgePlayback(VideoPlayerController controller) {
+    if (!_initialized || _failed || !_isForeground || _pausedByLifecycle) return;
+    final value = controller.value;
+    if (!value.isInitialized || value.hasError || _isCompleted(value)) return;
+    if (!value.isPlaying && !value.isBuffering) {
+      unawaited(controller.play());
+    }
   }
 
   void _startController() {
@@ -251,6 +369,7 @@ class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBinding
       }
       await controller.play();
       if (mounted && !_failed && identical(_controller, controller)) {
+        _startPlaybackRevealFallback(controller);
         _checkFirstFrame(controller);
       }
     } catch (error) {
@@ -266,21 +385,24 @@ class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBinding
       _reportError('video playback error: ${controller.value.errorDescription}');
       return;
     }
+    _nudgePlayback(controller);
     _checkFirstFrame(controller);
   }
 
   void _checkFirstFrame(VideoPlayerController controller) {
     if (_hasFirstFrame || _failed) return;
     final value = controller.value;
-    final played = value.isPlaying && !value.isBuffering && value.position > Duration.zero;
+    final hasDimensions = value.size.width > 0 && value.size.height > 0;
+    if (!value.isInitialized || !hasDimensions) {
+      return;
+    }
+    final advanced = value.position > Duration.zero && value.position >= _minPlayheadBeforeReveal;
+    final played = value.isPlaying && advanced;
     final completed =
-        value.isCompleted || (value.duration > Duration.zero && value.position >= value.duration);
-    if (value.isInitialized && (played || completed)) {
-      _startupTimer?.cancel();
-      _startupTimer = null;
-      if (mounted) {
-        setState(() => _hasFirstFrame = true);
-      }
+        value.isCompleted ||
+        (value.duration > Duration.zero && value.position >= value.duration);
+    if (played || completed) {
+      _revealVideo(controller);
     }
   }
 
@@ -329,9 +451,10 @@ class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBinding
     }
     if (hasPoster) {
       return PopupImageView(
-        image: PopupImage(url: url),
+        image: PopupImage(url: url, alt: fallback?.alt ?? ''),
         images: widget.images,
         placeholder: widget.placeholder,
+        transparentPlaceholderWhileLoading: true,
       );
     }
     if (fallback != null) {
@@ -363,12 +486,15 @@ class _PopupVideoPlayerState extends State<PopupVideoPlayer> with WidgetsBinding
         child: SizedBox(width: width, height: height, child: VideoPlayer(controller)),
       ),
     );
-    if (!_hasFirstFrame) {
-      return _withFallbackImageSemantics(
-        Stack(fit: StackFit.expand, children: [videoWidget, _poster()]),
-      );
-    }
-    return _withFallbackImageSemantics(videoWidget);
+    return _withFallbackImageSemantics(
+      Stack(
+        fit: StackFit.expand,
+        children: [
+          Opacity(opacity: _hasFirstFrame ? 1 : 0, child: videoWidget),
+          if (!_hidePoster) IgnorePointer(child: _poster()),
+        ],
+      ),
+    );
   }
 }
 
@@ -417,6 +543,7 @@ class _PopupMediaViewState extends State<PopupMediaView> {
 
   void _handleVideoError() {
     if (!mounted || _hasVideoError) return;
+    inAppLog('video pop-up falling back to poster still');
     setState(() => _hasVideoError = true);
   }
 
@@ -425,6 +552,7 @@ class _PopupMediaViewState extends State<PopupMediaView> {
     final video = widget.video;
     if (video != null && !_hasVideoError) {
       final posterUrl = _posterUrl;
+      final fallbackStill = widget.image;
       final builder = widget.videoBuilder;
       final child =
           builder != null
@@ -432,7 +560,8 @@ class _PopupMediaViewState extends State<PopupMediaView> {
               : PopupVideoPlayer(
                 video: video,
                 posterUrl: posterUrl,
-                fallbackImage: widget.image,
+                // Always pass image metadata for alt/poster semantics; [_poster] skips duplicate URLs.
+                fallbackImage: fallbackStill,
                 images: widget.images,
                 placeholder: widget.placeholder,
                 onError: _handleVideoError,
@@ -447,7 +576,18 @@ class _PopupMediaViewState extends State<PopupMediaView> {
       );
     }
 
-    return const SizedBox.shrink();
+    final posterStill = _posterUrl;
+    if (posterStill != null) {
+      return SizedBox.expand(
+        child: PopupImageView(
+          image: PopupImage(url: posterStill),
+          images: widget.images,
+          placeholder: widget.placeholder,
+        ),
+      );
+    }
+
+    return ColoredBox(color: widget.placeholder, child: const SizedBox.expand());
   }
 }
 
@@ -501,9 +641,15 @@ class PopupOverlayLayer extends StatelessWidget {
     );
   }
 
+  static double effectiveOpacity(PopupOverlay overlay, double fallbackOpacity) =>
+      (overlay.opacity ?? fallbackOpacity).clamp(0.0, 1.0);
+
   @override
   Widget build(BuildContext context) {
-    final opacity = (overlay.opacity ?? fallbackOpacity).clamp(0.0, 1.0);
+    final opacity = effectiveOpacity(overlay, fallbackOpacity);
+    if (opacity <= 0) {
+      return const SizedBox.shrink();
+    }
     final resolved = _resolveOverlay();
     final Widget fill;
     if (resolved.mode == PopupOverlayMode.gradient && resolved.colors.length >= 2) {

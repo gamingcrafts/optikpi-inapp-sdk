@@ -20,6 +20,7 @@ public final class PopupMediaView extends FrameLayout {
   private boolean videoFailed;
   private PopupVideoPlayerView playerView;
   private final ImageView imageView;
+  @Nullable private Runnable hidePosterAfterFirstFrame;
 
   public PopupMediaView(
       Context context,
@@ -39,13 +40,25 @@ public final class PopupMediaView extends FrameLayout {
     }
     maybeStartVideo();
     addView(imageView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+    imageView.setZ(1f);
     bindImage(initialStill());
   }
 
   @Nullable
   private PopupImage initialStill() {
-    if (video != null && video.posterUrl != null && !video.posterUrl.isEmpty()) {
-      return new PopupImage(video.posterUrl, null, null, null);
+    if (video != null) {
+      String poster = null;
+      if (video.posterUrl != null
+          && !video.posterUrl.isEmpty()
+          && !video.posterUrl.startsWith("gradient:")) {
+        poster = video.posterUrl;
+      } else if (image != null && !image.isGradient()) {
+        poster = image.url;
+      }
+      if (poster != null) {
+        String alt = image != null && image.alt != null ? image.alt : "";
+        return new PopupImage(poster, alt, null, null);
+      }
     }
     return image;
   }
@@ -71,6 +84,10 @@ public final class PopupMediaView extends FrameLayout {
               @Override
               public void onError() {
                 videoFailed = true;
+                if (hidePosterAfterFirstFrame != null) {
+                  removeCallbacks(hidePosterAfterFirstFrame);
+                  hidePosterAfterFirstFrame = null;
+                }
                 if (playerView != null) {
                   removeView(playerView);
                   playerView = null;
@@ -83,13 +100,30 @@ public final class PopupMediaView extends FrameLayout {
 
               @Override
               public void onFirstFrame() {
-                imageView.setVisibility(GONE);
+                hidePosterAfterFirstFrame =
+                    () -> {
+                      if (!videoFailed) {
+                        imageView.setVisibility(GONE);
+                      }
+                    };
+                postDelayed(hidePosterAfterFirstFrame, 100);
               }
             });
+    playerView.setZ(0f);
     addView(playerView, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+    imageView.bringToFront();
   }
 
   public View getImageView() {
     return imageView;
+  }
+
+  @Override
+  protected void onDetachedFromWindow() {
+    if (hidePosterAfterFirstFrame != null) {
+      removeCallbacks(hidePosterAfterFirstFrame);
+      hidePosterAfterFirstFrame = null;
+    }
+    super.onDetachedFromWindow();
   }
 }

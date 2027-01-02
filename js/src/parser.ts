@@ -310,6 +310,25 @@ function parseOverlay(value: unknown): PopupOverlay | undefined {
   return overlay;
 }
 
+function parseFullscreenBackground(value: unknown): PopupFullscreenBackground | undefined {
+  if (value === 'image' || value === 'video' || value === 'color') {
+    return value;
+  }
+  return undefined;
+}
+
+/** Honors editor `fullscreenBackground`, including `color` when media stays in the payload but must not paint. */
+function normalizeFullscreenBackgroundForDelivery(
+  layout: PopupLayout,
+  explicit: PopupFullscreenBackground | undefined,
+  _placement: PopupMediaPlacement | undefined,
+  _overlay: PopupOverlay | undefined,
+  _image: PopupImage | undefined,
+  _video: PopupVideo | undefined
+): PopupFullscreenBackground | undefined {
+  return explicit;
+}
+
 function parseClose(value: unknown): PopupClose {
   if (!isRecord(value)) return { ...DEFAULT_CLOSE };
   const rawPos = asString(value.position);
@@ -481,12 +500,27 @@ export function parsePopupContent(input: unknown): PopupContent | null {
       ? json.webMediaPlacement
       : undefined;
 
-  const fullscreenBackground: PopupFullscreenBackground | undefined =
-    json.fullscreenBackground === 'image' || json.fullscreenBackground === 'color'
-      ? json.fullscreenBackground
-      : undefined;
-
+  const explicitFullscreenBackground = parseFullscreenBackground(json.fullscreenBackground);
+  const explicitWebFullscreenBackground = parseFullscreenBackground(json.webFullscreenBackground);
   const overlay = parseOverlay(json.overlay);
+  const webOverlay = parseOverlay(json.webOverlay);
+
+  const fullscreenBackground = normalizeFullscreenBackgroundForDelivery(
+    layout,
+    explicitFullscreenBackground,
+    mediaPlacement,
+    overlay,
+    image,
+    video
+  );
+
+  const showTextAndButtons =
+    typeof json.showTextAndButtons === 'boolean' ? json.showTextAndButtons : undefined;
+  const webShowTextAndButtons =
+    typeof json.webShowTextAndButtons === 'boolean' ? json.webShowTextAndButtons : undefined;
+  const contentTextRequired =
+    typeof json.contentTextRequired === 'boolean' ? json.contentTextRequired : undefined;
+  const webVideoDisabled = json.webVideoDisabled === true ? true : undefined;
 
   const rawContentLevel = json.contentLevel;
   const contentLevel: PopupContentLevel | undefined =
@@ -529,7 +563,15 @@ export function parsePopupContent(input: unknown): PopupContent | null {
   if (mediaPlacement !== undefined) content.mediaPlacement = mediaPlacement;
   if (webMediaPlacement !== undefined) content.webMediaPlacement = webMediaPlacement;
   if (fullscreenBackground !== undefined) content.fullscreenBackground = fullscreenBackground;
+  if (explicitWebFullscreenBackground !== undefined) {
+    content.webFullscreenBackground = explicitWebFullscreenBackground;
+  }
   if (overlay !== undefined) content.overlay = overlay;
+  if (webOverlay !== undefined) content.webOverlay = webOverlay;
+  if (showTextAndButtons !== undefined) content.showTextAndButtons = showTextAndButtons;
+  if (webShowTextAndButtons !== undefined) content.webShowTextAndButtons = webShowTextAndButtons;
+  if (contentTextRequired !== undefined) content.contentTextRequired = contentTextRequired;
+  if (webVideoDisabled !== undefined) content.webVideoDisabled = webVideoDisabled;
   if (contentLevel !== undefined) content.contentLevel = contentLevel;
   if (webLayout !== undefined) content.webLayout = webLayout;
   if (webSize !== undefined) content.webSize = webSize;
@@ -675,28 +717,49 @@ export function resolveWebContentLevel(
   return 3;
 }
 
+/** Effective still image on Web (`webImage` override, tap actions stay on `image`). */
+export function resolveWebDeliverableImage(
+  content: Pick<PopupContent, 'webImage' | 'image'>
+): PopupImage | undefined {
+  if (content.webImage?.url) {
+    return {
+      url: content.webImage.url,
+      alt: content.webImage.alt ?? content.image?.alt ?? '',
+      tapAction: content.image?.tapAction,
+      webTapAction: content.image?.webTapAction
+    };
+  }
+  return content.image;
+}
+
 /**
- * Effective still image on Web: `webImage ?? image`.
+ * Effective still image on Web: `webImage ?? image` (Web card fields only).
  */
 export function resolveWebImage(
   content: Pick<PopupContent, 'webImage' | 'image'>
 ): PopupWebImage | undefined {
-  if (content.webImage?.url) {
-    return content.webImage;
+  const deliverable = resolveWebDeliverableImage(content);
+  if (!deliverable?.url) {
+    return undefined;
   }
-  if (content.image?.url) {
-    return content.image.alt !== undefined
-      ? { url: content.image.url, alt: content.image.alt }
-      : { url: content.image.url };
+  return deliverable.alt !== undefined
+    ? { url: deliverable.url, alt: deliverable.alt }
+    : { url: deliverable.url };
+}
+
+type WebDeliverableVideoInput = Pick<PopupContent, 'webVideo' | 'video' | 'webVideoDisabled'>;
+
+/** Effective looping video on Web (`webVideo` override, unless Web video is explicitly disabled). */
+export function resolveWebDeliverableVideo(content: WebDeliverableVideoInput): PopupVideo | undefined {
+  if (content.webVideoDisabled) {
+    return content.webVideo?.url ? content.webVideo : undefined;
   }
-  return undefined;
+  return content.webVideo ?? content.video;
 }
 
 /** Effective looping video on Web (`webVideo` override). */
-export function resolveWebVideo(
-  content: Pick<PopupContent, 'webVideo' | 'video'>
-): PopupVideo | undefined {
-  return content.webVideo ?? content.video;
+export function resolveWebVideo(content: WebDeliverableVideoInput): PopupVideo | undefined {
+  return resolveWebDeliverableVideo(content);
 }
 
 /**
@@ -747,12 +810,11 @@ export function resolveWebButtonAction(button: PopupButton): ResolvedWebAction {
 
 /**
  * Resolves image tap action on Web (`image.webTapAction`, `url` only).
- * Used for **image-only** layout only; Web modals do not make hero media tappable.
  */
 export function resolveWebImageTapAction(
-  content: Pick<PopupContent, 'image'>
+  content: Pick<PopupContent, 'webImage' | 'image'>
 ): { type: 'url'; value: string; openInNewTab: boolean } | null {
-  const tap = content.image?.webTapAction;
+  const tap = resolveWebDeliverableImage(content)?.webTapAction;
   if (!tap || tap.type !== 'url') return null;
   const value = tap.value.trim();
   if (!value) return null;
@@ -765,19 +827,203 @@ export function resolveWebImageTapAction(
 
 export type PopupPreviewChannel = 'mobile' | 'web';
 
-/** Resolves the effective full-screen background type, defaulting to image when media is set. */
+export function explicitFullscreenBackground(
+  content: PopupContent,
+  channel: PopupPreviewChannel = 'mobile'
+): PopupFullscreenBackground | undefined {
+  return channel === 'web'
+    ? (content.webFullscreenBackground ?? content.fullscreenBackground)
+    : content.fullscreenBackground;
+}
+
+function explicitBackgroundTypeForChannel(
+  content: PopupContent,
+  channel: PopupPreviewChannel
+): PopupFullscreenBackground | undefined {
+  return channel === 'web' ? content.webFullscreenBackground : content.fullscreenBackground;
+}
+
+/** True when title, body and buttons render for a channel (default on). */
+export function resolveShowTextAndButtons(
+  content: Pick<PopupContent, 'contentTextRequired' | 'showTextAndButtons' | 'webShowTextAndButtons'>,
+  channel: PopupPreviewChannel
+): boolean {
+  if (channel === 'web') {
+    if (content.webShowTextAndButtons !== undefined) {
+      return content.webShowTextAndButtons;
+    }
+    if (content.contentTextRequired === false) {
+      return false;
+    }
+    return true;
+  }
+  if (content.showTextAndButtons !== undefined) {
+    return content.showTextAndButtons;
+  }
+  if (content.contentTextRequired === false) {
+    return false;
+  }
+  return true;
+}
+
+/** Resolves full-bleed background type for a preview/delivery channel. */
 export function resolveFullscreenBackground(
   content: PopupContent,
   channel: PopupPreviewChannel = 'mobile'
 ): PopupFullscreenBackground {
-  if (content.fullscreenBackground) {
-    return content.fullscreenBackground;
+  const explicit = explicitFullscreenBackground(content, channel);
+  if (explicit) {
+    return explicit;
   }
-  const hasMedia =
+  const hasImage =
     channel === 'web'
-      ? Boolean(resolveWebImage(content)?.url || resolveWebVideo(content)?.url)
-      : Boolean(content.image?.url || content.video?.url);
-  return hasMedia ? 'image' : 'color';
+      ? Boolean(content.webImage?.url || content.image?.url)
+      : Boolean(content.image?.url);
+  const hasVideo =
+    channel === 'web'
+      ? Boolean(content.webVideo?.url || resolveWebDeliverableVideo(content)?.url)
+      : Boolean(content.video?.url);
+  if (hasImage) {
+    return 'image';
+  }
+  if (hasVideo) {
+    return 'video';
+  }
+  return 'color';
+}
+
+export function resolveChannelBackgroundVideo(
+  content: PopupContent,
+  channel: PopupPreviewChannel
+): PopupVideo | undefined {
+  if (channel === 'web') {
+    if (content.webFullscreenBackground === 'image') {
+      return content.webVideo?.url ? content.webVideo : undefined;
+    }
+    if (content.webFullscreenBackground === 'video') {
+      const deliverable = resolveWebDeliverableVideo(content);
+      return deliverable?.url ? deliverable : undefined;
+    }
+    if (content.webVideo?.url) {
+      return content.webVideo;
+    }
+    const inherited = resolveWebDeliverableVideo(content);
+    return inherited?.url ? inherited : undefined;
+  }
+  return content.video?.url ? content.video : undefined;
+}
+
+function resolveVideoFullBleedCoverMedia(
+  content: PopupContent,
+  channel: PopupPreviewChannel,
+  video: PopupVideo
+): { image?: PopupImage; video?: PopupVideo } {
+  const stillFallback =
+    channel === 'web'
+      ? resolveWebDeliverableImage(content)
+      : content.image?.url
+        ? content.image
+        : undefined;
+  return {
+    video,
+    image: stillFallback
+  };
+}
+
+function usesLegacyImageModeFullBleedVideo(
+  content: PopupContent,
+  channel: PopupPreviewChannel
+): boolean {
+  const explicitType = explicitBackgroundTypeForChannel(content, channel);
+  if (explicitType === 'video' || explicitType === 'color') {
+    return false;
+  }
+  if (channel === 'web' && content.webFullscreenBackground != null) {
+    return false;
+  }
+  const backgroundVideo = resolveChannelBackgroundVideo(content, channel);
+  if (!backgroundVideo?.url) {
+    return false;
+  }
+  if (explicitType === 'image') {
+    return true;
+  }
+  return resolveFullscreenBackground(content, channel) === 'image';
+}
+
+function channelHasDeliverableBackgroundAsset(
+  content: PopupContent,
+  channel: PopupPreviewChannel,
+  type: PopupFullscreenBackground
+): boolean {
+  if (type === 'color') {
+    return false;
+  }
+  if (type === 'video') {
+    return Boolean(resolveChannelBackgroundVideo(content, channel)?.url);
+  }
+  if (channel === 'web') {
+    if (content.webImage?.url || content.image?.url) {
+      return true;
+    }
+    return usesLegacyImageModeFullBleedVideo(content, channel);
+  }
+  if (content.image?.url) {
+    return true;
+  }
+  return usesLegacyImageModeFullBleedVideo(content, channel);
+}
+
+/** Image and video for full-bleed cover renderers on Web or mobile. */
+export function resolveChannelFullBleedCoverMedia(
+  content: PopupContent,
+  channel: PopupPreviewChannel
+): { image?: PopupImage; video?: PopupVideo } {
+  const backgroundType = resolveFullscreenBackground(content, channel);
+  if (backgroundType === 'color') {
+    return {};
+  }
+  if (backgroundType === 'image') {
+    const legacyVideo = usesLegacyImageModeFullBleedVideo(content, channel)
+      ? resolveChannelBackgroundVideo(content, channel)
+      : undefined;
+    if (legacyVideo?.url) {
+      return resolveVideoFullBleedCoverMedia(content, channel, legacyVideo);
+    }
+    const image =
+      channel === 'web'
+        ? resolveWebDeliverableImage(content)
+        : content.image?.url
+          ? content.image
+          : undefined;
+    return { image, video: undefined };
+  }
+  const video = resolveChannelBackgroundVideo(content, channel);
+  if (!video?.url) {
+    return {};
+  }
+  return resolveVideoFullBleedCoverMedia(content, channel, video);
+}
+
+function toWebImage(image: PopupImage | undefined): PopupWebImage | undefined {
+  if (!image?.url) {
+    return undefined;
+  }
+  return image.alt !== undefined ? { url: image.url, alt: image.alt } : { url: image.url };
+}
+
+function resolveWebPopupImageTapAction(
+  content: PopupContent,
+  layout: 'modal' | 'imageOnly',
+  showMedia: boolean
+): { type: 'url'; value: string; openInNewTab: boolean } | null {
+  if (layout === 'imageOnly') {
+    return resolveWebImageTapAction(content);
+  }
+  if (!resolveShowTextAndButtons(content, 'web') && showMedia) {
+    return resolveWebImageTapAction(content);
+  }
+  return null;
 }
 
 /** True when mobile modal at the 300×250 IAB slot always uses in-card media, never full background. */
@@ -812,22 +1058,36 @@ function inferLegacyWebMediaPlacement(content: PopupContent): PopupMediaPlacemen
     return 'background';
   }
   const webLayout = resolveWebLayout(content);
+  const explicitWebBackground = explicitFullscreenBackground(content, 'web');
   if (content.layout === 'fullscreen' && webLayout === 'modal') {
-    if (content.fullscreenBackground === 'color') {
+    if (explicitWebBackground === 'color') {
       return 'modal';
     }
-    if (content.overlay != null || content.fullscreenBackground === 'image') {
+    if (
+      content.webOverlay != null ||
+      content.overlay != null ||
+      explicitWebBackground === 'image' ||
+      explicitWebBackground === 'video'
+    ) {
       return 'background';
     }
     return 'modal';
   }
-  if (content.fullscreenBackground === 'image') {
+  if (explicitWebBackground === 'image' || explicitWebBackground === 'video') {
     return 'background';
   }
   if (content.layout === 'modal' && webLayout === 'modal') {
+    if (content.webOverlay != null || content.overlay != null) {
+      return 'background';
+    }
     return 'modal';
   }
-  if (content.overlay == null && content.fullscreenBackground == null) {
+  if (
+    content.webOverlay == null &&
+    content.overlay == null &&
+    content.fullscreenBackground == null &&
+    content.webFullscreenBackground == null
+  ) {
     return 'modal';
   }
   return 'background';
@@ -867,7 +1127,11 @@ function legacyStackedBlockedByColorOnlyFlag(
   content: PopupContent,
   channel: PopupPreviewChannel
 ): boolean {
-  if (content.fullscreenBackground !== 'color') {
+  const colorOnlyFlag =
+    channel === 'web'
+      ? content.webFullscreenBackground === 'color' || content.fullscreenBackground === 'color'
+      : content.fullscreenBackground === 'color';
+  if (!colorOnlyFlag) {
     return false;
   }
   if (channel === 'web') {
@@ -918,20 +1182,20 @@ export function usesDisplayedFullBleedBackgroundMedia(
   if (resolveMediaPlacement(content, channel) !== 'background') {
     return false;
   }
-  const hasMedia =
-    channel === 'web'
-      ? hasFullBleedBackgroundMedia(content)
-      : Boolean(content.image?.url || content.video?.url);
-  if (!hasMedia) {
+  const backgroundType = resolveFullscreenBackground(content, channel);
+  if (backgroundType === 'color') {
     return false;
   }
-  if (content.fullscreenBackground === 'color') {
-    return false;
+  if (channel === 'web') {
+    return channelHasDeliverableBackgroundAsset(content, channel, backgroundType);
   }
   if (content.layout === 'fullscreen') {
-    return resolveFullscreenBackground(content, channel) === 'image';
+    return channelHasDeliverableBackgroundAsset(content, channel, backgroundType);
   }
-  return true;
+  if (content.fullscreenBackground != null) {
+    return channelHasDeliverableBackgroundAsset(content, channel, backgroundType);
+  }
+  return Boolean(content.image?.url || content.video?.url);
 }
 
 /**
@@ -968,8 +1232,10 @@ export function resolveWebOverlay(
 export function resolveWebPopup(content: PopupContent): ResolvedWebPopup {
   const layout = resolveWebLayout(content);
   const size = resolveWebSize(content);
-  const image = resolveWebImage(content);
-  const video = resolveWebVideo(content);
+  const deliverableStill = resolveWebImage(content);
+  const deliverableVideo = resolveWebVideo(content);
+  const showTextAndButtons = resolveShowTextAndButtons(content, 'web');
+  const webOverlay = content.webOverlay ?? content.overlay;
 
   if (layout === 'imageOnly') {
     const imageTapAction = resolveWebImageTapAction(content);
@@ -977,9 +1243,9 @@ export function resolveWebPopup(content: PopupContent): ResolvedWebPopup {
       layout: 'imageOnly',
       size,
       contentLevel: 2,
-      image,
-      video,
-      showMedia: Boolean(image?.url || video?.url),
+      image: deliverableStill,
+      video: deliverableVideo,
+      showMedia: Boolean(deliverableStill?.url || deliverableVideo?.url),
       legacyStacked: false,
       overlay: null,
       buttons: [],
@@ -993,30 +1259,33 @@ export function resolveWebPopup(content: PopupContent): ResolvedWebPopup {
     usesLegacyStackedPopupForLayout(content, 'modal', 'web') &&
     !legacyStackedBlockedByColorOnlyFlag(content, 'web');
   const showMedia = usesDisplayedFullBleedBackgroundMedia(content, 'web');
-  const hasLegacyBandMedia = Boolean(image?.url || video?.url);
+  const cover = resolveChannelFullBleedCoverMedia(content, 'web');
+  const hasLegacyBandMedia = Boolean(deliverableStill?.url || deliverableVideo?.url);
   const resolvedContentLevel =
     legacyStacked && hasLegacyBandMedia ? 3 : resolveWebContentLevel(content);
 
-  const buttons = content.buttons.slice(0, 2).map((button) => ({
-    label: button.label,
-    style: button.style,
-    action: resolveWebButtonAction(button),
-    sourceIndex: button.sourceIndex
-  }));
+  const buttons = (showTextAndButtons ? content.buttons : [])
+    .slice(0, 2)
+    .map((button) => ({
+      label: button.label,
+      style: button.style,
+      action: resolveWebButtonAction(button),
+      sourceIndex: button.sourceIndex
+    }));
 
   return {
     layout: 'modal',
     size,
     contentLevel: resolvedContentLevel,
-    title: content.title,
-    body: content.body,
-    image,
-    video,
+    title: showTextAndButtons ? content.title : undefined,
+    body: showTextAndButtons ? content.body : undefined,
+    image: showMedia ? toWebImage(cover.image) : deliverableStill,
+    video: showMedia ? cover.video : deliverableVideo,
     showMedia,
     legacyStacked,
-    overlay: resolveWebOverlay(content.overlay, content.theme.overlayOpacity),
+    overlay: resolveWebOverlay(webOverlay, content.theme.overlayOpacity),
     buttons,
-    imageTapAction: null,
+    imageTapAction: resolveWebPopupImageTapAction(content, layout, showMedia),
     close: content.close,
     theme: content.theme,
     autoDismissSec: content.autoDismissSec

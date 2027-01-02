@@ -119,6 +119,7 @@ class OptikpiInAppController with WidgetsBindingObserver {
   bool _observing = false;
   Timer? _flushTimer;
   int _testCount = 0;
+  int _testPreviewGeneration = 0;
 
   String? _route;
   int _visit = 0;
@@ -380,6 +381,30 @@ class OptikpiInAppController with WidgetsBindingObserver {
 
   // ---- showing --------------------------------------------------------------------------------
 
+  Future<void> _prefetchPopupStillImages(PopupContent content) async {
+    final urls = <String>{};
+    if (content.rendersVideoMedia()) {
+      final poster = content.effectiveVideoPosterUrl;
+      if (poster != null) {
+        urls.add(poster);
+      }
+    }
+    if (content.drawsImage() && content.image != null && !content.image!.isGradient) {
+      urls.add(content.image!.url);
+    }
+    for (final url in urls) {
+      await images
+          .load(url)
+          .timeout(
+            imageWait,
+            onTimeout: () {
+              inAppLog('image still loading after ${imageWait.inSeconds} s: $url');
+              return null;
+            },
+          );
+    }
+  }
+
   void _showMoment() {
     final session = _session;
     if (session == null) return;
@@ -406,19 +431,14 @@ class OptikpiInAppController with WidgetsBindingObserver {
         blockedRoutes: session.blockedRoutes,
         now: _clock(),
       );
-      final image = next?.content.image;
-      if (image != null && !image.isGradient) {
-        // Bounded here too: while this waits no other pop-up can show, so a load that never
-        // ends must not hold the queue. The pop-up then shows and its view loads the image.
-        await images
-            .load(image.url)
-            .timeout(
-              imageWait,
-              onTimeout: () {
-                inAppLog('image still loading after ${imageWait.inSeconds} s: ${image.url}');
-                return null;
-              },
-            );
+      if (next != null) {
+        final prefetch = _prefetchPopupStillImages(next.content);
+        // Video pop-ups draw poster + MP4 in [PopupVideoPlayer]; don't hold the queue for prefetch.
+        if (next.content.rendersVideoMedia()) {
+          unawaited(prefetch);
+        } else {
+          await prefetch;
+        }
       }
     } catch (error) {
       // Silent by contract (storage failed); the next show moment tries again.
@@ -456,6 +476,8 @@ class OptikpiInAppController with WidgetsBindingObserver {
     PopupDeepLinkHandler? onDeepLink,
     PopupCustomActionHandler? onCustomAction,
   }) {
+    unawaited(_prefetchPopupStillImages(content));
+    final previewGeneration = ++_testPreviewGeneration;
     _testCount++;
     final popup = InAppPopup(
       id: 'test-$_testCount',
@@ -463,13 +485,24 @@ class OptikpiInAppController with WidgetsBindingObserver {
       createdAt: _clock().toUtc(),
       content: content,
     );
-    current.value = ActivePopup._(
+    final next = ActivePopup._(
       popup,
       null,
       onDeepLink ?? _session?.onDeepLink,
       onCustomAction ?? _session?.onCustomAction,
       isTest: true,
     );
+    // Tear down any on-screen test pop-up (and its video player) before showing the next payload.
+    if (current.value?.isTest == true) {
+      current.value = null;
+      scheduleMicrotask(() {
+        if (previewGeneration == _testPreviewGeneration) {
+          current.value = next;
+        }
+      });
+    } else {
+      current.value = next;
+    }
   }
 
   // ---- what the host reports ------------------------------------------------------------------
@@ -507,7 +540,7 @@ class OptikpiInAppController with WidgetsBindingObserver {
 
   void tapImage(ActivePopup active) {
     final action = active.content.image?.tapAction;
-    if (action == null && active.content.layout != PopupLayout.imageOnly) return;
+    if (action == null && !active.content.isMediaOnlyTapTarget()) return;
     if (!close(active, dismissed: false)) return;
     _track(active, PopupEventType.click);
     if (action != null) _perform(active, action);
